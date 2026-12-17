@@ -221,14 +221,18 @@ fn contains_search_is_linear() {
 
 #[test]
 fn transform_chain_respects_budget() {
-    // 200 alternating transforms over a 1 MiB argument, 20 ms budget: the
+    // 200 alternating transforms over a 1 MiB argument, 5 ms budget: the
     // chain must stop between transforms and fail closed, not run to
     // completion. Alternating case keeps every pass allocating even after
     // the SWAR prescan optimization (a plain lowercase chain now finishes
     // inside the budget in release, which is the optimization working).
+    // Budget is 5 ms, not 20: the unbounded chain measures ~37 ms
+    // locally, so 20 ms left under 2x margin and a faster CI runner
+    // could finish legitimately inside the budget (correct behavior,
+    // failing expect). Same boundary class as detector_respects_budget.
     let chain = ",t:lowercase,t:uppercase".repeat(100);
     let w = waf(&format!(
-        "CorusTimeBudget 20\nSecRule ARGS:big \"@contains zzz\" \"id:1,phase:2,deny,t:none{chain}\""
+        "CorusTimeBudget 5\nSecRule ARGS:big \"@contains zzz\" \"id:1,phase:2,deny,t:none{chain}\""
     ));
     let uri = format!("/?big={}", "A".repeat(1 << 20));
     let t0 = Instant::now();
