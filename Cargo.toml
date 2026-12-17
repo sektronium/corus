@@ -1,0 +1,31 @@
+[package]
+name = "corus"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "CORUS - memory-safe, linear-time, SecLang/OWASP CRS compatible Web Application Firewall engine"
+license = "Apache-2.0"
+keywords = ["waf", "modsecurity", "seclang", "crs", "security"]
+categories = ["web-programming", "network-programming"]
+
+[lib]
+name = "corus"
+path = "src/lib.rs"
+
+[[bin]]
+name = "corus"
+path = "src/bin/corus.rs"
+
+# Zero third-party dependencies on purpose: the supply-chain attack surface is the Rust std library only.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"   # an internal bug is contained per transaction (fail-closed), never kills the host
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

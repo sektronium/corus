@@ -1,0 +1,14 @@
+# Build artifacts and logs
+/target/
+*.log
+
+# Local measurement tooling and raw results: not part of the published
+# crate (contains local paths and comparison harnesses).
+/tools/
+
+# Local secrets / environment, never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
