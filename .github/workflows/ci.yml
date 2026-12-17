@@ -1,0 +1,49 @@
+# CORUS CI.
+# MSRV is rust-version in Cargo.toml (1.80): the msrv job pins that exact
+# toolchain so a post-1.80 API cannot slip in unnoticed.
+# Supply chain: read-only token, no persisted git credentials, bounded
+# job time. Third-party actions are pinned to full commit SHAs
+# (verified against the upstream repositories 2026-12-17); Dependabot
+# proposes SHA bumps for review. No secrets are used, no
+# pull_request_target, and no untrusted event data reaches run:.
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  msrv:
+    name: test (rust 1.80 MSRV)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ce789c5f4b53ecc52eca3c8a08bed3f3e4397f17 # 1.80.0 branch
+        with:
+          toolchain: "1.80.0"
+      - run: cargo test --release --locked
+  stable:
+    name: fmt + clippy + test (stable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # glibc malloc arenas: with hundreds of worker threads, per-thread
+      # arenas retain peak RSS after upload bursts. Capping arenas trades
+      # a little allocator contention for a much smaller retained peak.
+      # See README, Limitações item 6.
+      MALLOC_ARENA_MAX: "2"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked
