@@ -246,11 +246,30 @@ fn transform_chain_respects_budget() {
 fn detector_respects_budget() {
     // One huge argument through @detectSQLi with a small budget: the
     // detector's own ticker must stop it (503), not scan unbounded.
+    // Margin matters: completing inside the budget is correct behavior,
+    // so the unbounded scan must cost far more than the budget on any
+    // machine. The previous shape (500k repeats, 20 ms) measured ~20 ms
+    // unbounded locally — exactly on the boundary — and a faster CI
+    // runner finished legitimately inside the budget, failing the
+    // expect. This shape scans ~40 ms locally against a 5 ms budget.
+    let body = format!("big={}", "a%20".repeat(1_000_000));
+    // Control: same input, budget disabled, completes with no match —
+    // the 503 below is the budget, not a detection.
     let w = waf(
-        "CorusTimeBudget 20\nSecRequestBodyLimit 4000000\nSecRequestBodyNoFilesLimit 4000000\n\
+        "CorusTimeBudget 0\nSecRequestBodyLimit 8000000\nSecRequestBodyNoFilesLimit 8000000\n\
          SecRule ARGS:big \"@detectSQLi\" \"id:942100,phase:2,deny,status:403\"",
     );
-    let body = format!("big={}", "a%20".repeat(500_000));
+    let mut tx = w.new_transaction();
+    tx.process_uri(b"/", "POST", "HTTP/1.1");
+    tx.add_request_header(b"Content-Type", b"application/x-www-form-urlencoded");
+    assert!(tx.process_request_headers().is_none());
+    let _ = tx.write_request_body(body.as_bytes());
+    assert!(tx.process_request_body().is_none(), "control must pass");
+
+    let w = waf(
+        "CorusTimeBudget 5\nSecRequestBodyLimit 8000000\nSecRequestBodyNoFilesLimit 8000000\n\
+         SecRule ARGS:big \"@detectSQLi\" \"id:942100,phase:2,deny,status:403\"",
+    );
     let mut tx = w.new_transaction();
     tx.process_uri(b"/", "POST", "HTTP/1.1");
     tx.add_request_header(b"Content-Type", b"application/x-www-form-urlencoded");
