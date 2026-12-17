@@ -119,13 +119,15 @@ fn time_budget_bounds_cpu_per_transaction() {
     assert!(it.is_none());
     assert!(anomalies(&tx).contains(&"time_budget_exhausted".into()));
 
-    // with the budget disabled the same request completes (and is slower)
+    // with the budget disabled the same request completes. No relative
+    // timing assertion: bounded-vs-unbounded wall clock inverts under
+    // parallel CI load; the absolute bound above is the budget proof.
     let unbounded = rules.replace("CorusTimeBudget 20", "CorusTimeBudget 0");
     let t0 = Instant::now();
     let (it, tx) = request(&waf("On", &unbounded), "POST", b"/", hdr, &body);
     assert!(it.is_none(), "{it:?}");
     assert!(!anomalies(&tx).contains(&"time_budget_exhausted".into()));
-    assert!(t0.elapsed() > el);
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
 }
 
 #[test]
