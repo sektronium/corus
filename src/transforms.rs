@@ -154,15 +154,67 @@ impl Transform {
     }
 }
 
+/// Absolute ceiling on one checked transform output. A single expansive
+/// step (hexEncode of a 40 MiB value) must be refused *before* it
+/// allocates, not discovered after the copy: the deadline check alone
+/// cannot stop one giant linear pass from overshooting the budget by
+/// seconds and gigabytes.
+pub const MAX_TRANSFORM_OUTPUT: usize = 64 << 20;
+/// A checked chain may grow its input at most this many times (with a
+/// floor, so small values keep working through ordinary expansive
+/// chains, and the absolute ceiling above). Repeated hexEncode /
+/// urlEncode / base64Encode in a rule is exponential growth from a
+/// small attacker-controlled value; past the cap the chain fails
+/// closed with the same budget error the evaluator already treats as
+/// inconclusive/block, instead of materializing the expansion.
+pub const MAX_CHAIN_GROWTH: usize = 32;
+pub const MIN_CHAIN_OUTPUT: usize = 1 << 20;
+
 impl Transform {
+    /// Worst-case output size for `input_len`, used to refuse an
+    /// expansive step before allocating its output. Shrinking and
+    /// same-size transforms report the input size (case folding can
+    /// expand a few Unicode code points, hence 2x there); the caller
+    /// also checks the actual output, so an underestimate here can
+    /// never let an over-cap value through.
+    fn max_output(&self, input_len: usize) -> usize {
+        use Transform::*;
+        if matches!(self, Base64Encode) {
+            return input_len.div_ceil(3).saturating_mul(4);
+        }
+        let (num, den, floor) = match self {
+            HexEncode => (2, 1, 0),
+            UrlEncode => (3, 1, 0),
+            Utf8ToUnicode => (6, 1, 0),
+            Lowercase | Uppercase => (2, 1, 0),
+            Length => (1, 1, 20),
+            Md5 => (1, 1, 16),
+            Sha1 => (1, 1, 20),
+            _ => (1, 1, 0),
+        };
+        input_len.saturating_mul(num).div_ceil(den).max(floor)
+    }
+
     /// Like [`Transform::apply`], but a large input is never transformed
     /// past the transaction deadline: expiry before or after the (linear)
-    /// pass is reported instead of silently finishing the work.
+    /// pass is reported instead of silently finishing the work. An
+    /// output past [`MAX_TRANSFORM_OUTPUT`] is refused up front with
+    /// the same budget error (fail-closed).
     pub fn apply_checked<'a>(&self, input: &'a [u8]) -> Result<Cow<'a, [u8]>, crate::budget::Timeout> {
+        self.apply_capped(input, MAX_TRANSFORM_OUTPUT)
+    }
+
+    fn apply_capped<'a>(&self, input: &'a [u8], cap: usize) -> Result<Cow<'a, [u8]>, crate::budget::Timeout> {
+        if self.max_output(input.len()) > cap {
+            return Err(crate::budget::Timeout);
+        }
         if input.len() > 8192 {
             crate::budget::check()?;
         }
         let r = self.apply(input);
+        if r.len() > cap {
+            return Err(crate::budget::Timeout);
+        }
         if input.len() > 8192 {
             crate::budget::check()?;
         }
@@ -187,13 +239,24 @@ pub fn apply_chain<'a>(chain: &[Transform], input: &'a [u8]) -> Cow<'a, [u8]> {
 
 /// Like [`apply_chain`], checking the transaction deadline between
 /// transforms (and around each large one), so a long chain over a large
-/// value stops at the budget instead of running to completion.
+/// value stops at the budget instead of running to completion. Output
+/// growth is capped at [`MAX_CHAIN_GROWTH`]x the chain input (floor
+/// [`MIN_CHAIN_OUTPUT`], ceiling [`MAX_TRANSFORM_OUTPUT`]): an
+/// expansive chain such as hexEncode repeated 20 times on a 1 KiB
+/// value fails closed at the cap instead of materializing 1 GiB.
 pub fn apply_chain_checked<'a>(chain: &[Transform], input: &'a [u8]) -> Result<Cow<'a, [u8]>, crate::budget::Timeout> {
+    // Never below the input itself: shrinking transforms on an
+    // already-large value must keep working; only growth is capped.
+    let cap = input
+        .len()
+        .saturating_mul(MAX_CHAIN_GROWTH)
+        .clamp(MIN_CHAIN_OUTPUT, MAX_TRANSFORM_OUTPUT)
+        .max(input.len());
     let mut cur: Cow<'a, [u8]> = Cow::Borrowed(input);
     for t in chain {
         cur = match cur {
-            Cow::Borrowed(b) => t.apply_checked(b)?,
-            Cow::Owned(v) => match t.apply_checked(&v)? {
+            Cow::Borrowed(b) => t.apply_capped(b, cap)?,
+            Cow::Owned(v) => match t.apply_capped(&v, cap)? {
                 Cow::Borrowed(_) => Cow::Owned(v),
                 Cow::Owned(n) => Cow::Owned(n),
             },
@@ -1179,6 +1242,22 @@ fn normalize_path(input: &[u8], win: bool) -> Option<Vec<u8>> {
 }
 
 fn cmd_line(input: &[u8]) -> Option<Vec<u8>> {
+    // Fold fullwidth/look-alike code points first: a normalizing backend
+    // (NFKC, best-fit collation) turns U+FF3C into '\' and U+FF0F into
+    // '/', so shell syntax spelled fullwidth must normalize identically
+    // to its ASCII spelling or it walks past cmdLine rules.
+    if input.iter().any(|b| !b.is_ascii()) {
+        let mut folded = Vec::with_capacity(input.len());
+        for chunk in input.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                push_codepoint(&mut folded, c as u32);
+            }
+            folded.extend_from_slice(chunk.invalid());
+        }
+        if folded.as_slice() != input {
+            return Some(cmd_line(&folded).unwrap_or(folded));
+        }
+    }
     // Scalar prescan kept: the trigger set is too wide for SWAR to win here.
     let clean = input.first() != Some(&b' ')
         && !input.iter().enumerate().any(|(i, &b)| {

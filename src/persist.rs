@@ -12,6 +12,17 @@
 //! - <= 256 variables and <= 64 KiB of name+value bytes per record
 //! - record TTL and per-variable expiry clamped to 1s..=1 year; all
 //!   `Instant` arithmetic is checked, so a giant `expirevar` cannot panic.
+//!
+//! Eviction is segmented so a key flood cannot flush an established
+//! counter (rate-limit reset): new records start probationary and are
+//! promoted to the protected segment (7/8 of each shard) after repeated
+//! access. Eviction removes expired records, then oldest probationary
+//! ones; a protected record leaves only by TTL expiry, never because
+//! newer keys arrived. The cost: under a sustained flood, brand-new
+//! keys churn in the probationary segment and may lose their counter
+//! before promotion, and once the protected segment is full of live
+//! records no new record can be promoted until some expire --
+//! established counters win over newcomers, by design.
 
 use crate::rule::SetOp;
 use crate::variables::VarKind;
@@ -30,9 +41,17 @@ pub const MAX_PERSIST_TTL_SECS: u64 = 31_536_000; // 1 year
 
 type Vars = BTreeMap<Vec<u8>, (Vec<u8>, Option<Instant>)>;
 
+/// Accesses (creation counts as one) before a record is promoted from
+/// the probationary to the protected segment. A one-shot flood key
+/// (initcol + one setvar = 2) never promotes; a counter seen on a
+/// second request does.
+const PROMOTE_TOUCHES: u32 = 3;
+
 struct Record {
     vars: Vars,
     last: Instant,
+    touches: u32,
+    protected: bool,
     /// deprecatevar schedule per variable: (amount, period_secs, anchor
     /// of the last applied decay). Applied by `prune`, so a counter
     /// decays on load/update even if the action is not re-issued.
@@ -47,6 +66,8 @@ impl Record {
         Record {
             vars,
             last: now,
+            touches: 1,
+            protected: false,
             deprecate_anchors: BTreeMap::new(),
         }
     }
@@ -89,12 +110,41 @@ impl Record {
     }
 }
 
-type Shard = Mutex<HashMap<(VarKind, Vec<u8>), Record>>;
+struct ShardInner {
+    map: HashMap<(VarKind, Vec<u8>), Record>,
+    /// Live protected-segment records; probationary = map.len() - this.
+    protected: usize,
+}
+
+impl ShardInner {
+    fn remove(&mut self, k: &(VarKind, Vec<u8>)) -> Option<Record> {
+        let r = self.map.remove(k)?;
+        if r.protected {
+            self.protected -= 1;
+        }
+        Some(r)
+    }
+    /// Counts an access to an existing record and promotes it when it
+    /// has been touched enough and the protected segment has room.
+    /// Promotion denied (segment full of live records) leaves the
+    /// record probationary; it can promote later once room frees.
+    fn touch(&mut self, k: &(VarKind, Vec<u8>), protected_quota: usize) {
+        let Some(r) = self.map.get_mut(k) else { return };
+        r.touches = r.touches.saturating_add(1);
+        if !r.protected && r.touches >= PROMOTE_TOUCHES && self.protected < protected_quota {
+            r.protected = true;
+            self.protected += 1;
+        }
+    }
+}
+
+type Shard = Mutex<ShardInner>;
 
 pub struct PersistStore {
     hasher: std::collections::hash_map::RandomState,
     shards: Vec<Shard>,
     max_per_shard: usize,
+    protected_per_shard: usize,
     ttl: Duration,
 }
 
@@ -112,10 +162,20 @@ impl PersistStore {
         // sum to <= max_records, so the total is a real ceiling.
         let max_records = max_records.clamp(1, MAX_PERSIST_RECORDS);
         let n = 16usize.min(max_records);
+        let max_per_shard = (max_records / n).max(1);
         PersistStore {
             hasher: std::collections::hash_map::RandomState::new(),
-            shards: (0..n).map(|_| Mutex::new(HashMap::new())).collect(),
-            max_per_shard: (max_records / n).max(1),
+            shards: (0..n)
+                .map(|_| {
+                    Mutex::new(ShardInner {
+                        map: HashMap::new(),
+                        protected: 0,
+                    })
+                })
+                .collect(),
+            max_per_shard,
+            // 7/8 protected, at least one slot even in a tiny shard.
+            protected_per_shard: (max_per_shard * 7 / 8).max(1),
             ttl: Duration::from_secs(ttl_secs.clamp(1, MAX_PERSIST_TTL_SECS)),
         }
     }
@@ -129,58 +189,78 @@ impl PersistStore {
         &self.shards[(h.finish() as usize) % self.shards.len()]
     }
 
-    /// Makes room for one new record: expired records first, then the
-    /// oldest eighth (amortized, so churn does not sort on every insert).
-    fn evict(&self, map: &mut HashMap<(VarKind, Vec<u8>), Record>, now: Instant) {
+    /// Makes room for one new record: expired records first (either
+    /// segment), then a batch of the oldest probationary records
+    /// (amortized, so churn does not sort on every insert). Protected
+    /// records are never evicted here, so no volume of new keys can
+    /// flush an established counter. Returns false when the shard is
+    /// full of live protected records and nothing may be evicted.
+    fn evict(&self, inner: &mut ShardInner, now: Instant) -> bool {
         let ttl = self.ttl;
-        map.retain(|_, r| now.duration_since(r.last) < ttl);
-        if map.len() >= self.max_per_shard {
-            let mut ages: Vec<(Instant, (VarKind, Vec<u8>))> = map.iter().map(|(k, r)| (r.last, k.clone())).collect();
-            ages.sort_by_key(|(t, _)| *t);
-            let drop_n = (self.max_per_shard / 8 + 1).max(map.len() + 1 - self.max_per_shard);
-            for (_, k) in ages.into_iter().take(drop_n) {
-                map.remove(&k);
-            }
+        inner.map.retain(|_, r| now.duration_since(r.last) < ttl);
+        inner.protected = inner.map.values().filter(|r| r.protected).count();
+        if inner.map.len() < self.max_per_shard {
+            return true;
         }
+        let mut ages: Vec<(Instant, (VarKind, Vec<u8>))> = inner
+            .map
+            .iter()
+            .filter(|(_, r)| !r.protected)
+            .map(|(k, r)| (r.last, k.clone()))
+            .collect();
+        if ages.is_empty() {
+            return false;
+        }
+        ages.sort_by_key(|(t, _)| *t);
+        let drop_n = (self.max_per_shard / 8 + 1)
+            .max(inner.map.len() + 1 - self.max_per_shard)
+            .min(ages.len());
+        for (_, k) in ages.into_iter().take(drop_n) {
+            inner.remove(&k);
+        }
+        inner.map.len() < self.max_per_shard
     }
 
     /// Returns the live record for (coll, key), creating it (with eviction)
-    /// or resetting it when its TTL has passed. `None` for an oversize key.
+    /// or resetting it when its TTL has passed. `Err` for an oversize key
+    /// or a shard full of live protected records (fail-closed: the new
+    /// counter is refused, established ones are not flushed for it).
     /// The bool says whether the record is newly created/reset.
     fn ensure<'m>(
         &self,
-        map: &'m mut HashMap<(VarKind, Vec<u8>), Record>,
+        inner: &'m mut ShardInner,
         coll: VarKind,
         key: &[u8],
         now: Instant,
-    ) -> Option<(&'m mut Record, bool)> {
+    ) -> Result<(&'m mut Record, bool), &'static str> {
         if key.len() > MAX_PERSIST_KEY {
-            return None;
+            return Err("persistent collection key too large");
         }
         let k = (coll, key.to_vec());
-        let stale = match map.get(&k) {
+        let stale = match inner.map.get(&k) {
             Some(r) => now.duration_since(r.last) >= self.ttl,
             None => false,
         };
         if stale {
-            map.remove(&k);
+            inner.remove(&k);
         }
-        if !map.contains_key(&k) {
-            if map.len() >= self.max_per_shard {
-                self.evict(map, now);
+        if !inner.map.contains_key(&k) {
+            if inner.map.len() >= self.max_per_shard && !self.evict(inner, now) {
+                return Err("persistent collection full of established records");
             }
-            map.insert(k.clone(), Record::fresh(key, now));
-            return map.get_mut(&k).map(|r| (r, true));
+            inner.map.insert(k.clone(), Record::fresh(key, now));
+            return Ok((inner.map.get_mut(&k).expect("just inserted"), true));
         }
-        map.get_mut(&k).map(|r| (r, false))
+        inner.touch(&k, self.protected_per_shard);
+        Ok((inner.map.get_mut(&k).expect("checked present"), false))
     }
 
     /// Loads (creating if needed) a record and returns a snapshot of its live variables.
     /// An oversize key yields an empty snapshot and stores nothing.
     pub fn load(&self, coll: VarKind, key: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let mut map = self.shard(coll, key).lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.shard(coll, key).lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let Some((r, is_new)) = self.ensure(&mut map, coll, key, now) else {
+        let Ok((r, is_new)) = self.ensure(&mut inner, coll, key, now) else {
             return BTreeMap::new();
         };
         r.last = now;
@@ -217,25 +297,28 @@ impl PersistStore {
         if matches!(var, b"is_new" | b"timeout" | b"key" | b"create_time") && op != SetOp::Delete {
             return (None, Some("persistent variable name is reserved"));
         }
-        let mut map = self.shard(coll, key).lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.shard(coll, key).lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         // Delete never creates a record.
         if op == SetOp::Delete {
             if key.len() <= MAX_PERSIST_KEY {
-                if let Some(r) = map.get_mut(&(coll, key.to_vec())) {
-                    if now.duration_since(r.last) >= self.ttl {
-                        map.remove(&(coll, key.to_vec()));
-                    } else {
-                        r.prune(now);
-                        r.vars.remove(var);
-                        r.last = now;
-                    }
+                let stale = inner
+                    .map
+                    .get(&(coll, key.to_vec()))
+                    .is_some_and(|r| now.duration_since(r.last) >= self.ttl);
+                if stale {
+                    inner.remove(&(coll, key.to_vec()));
+                } else if let Some(r) = inner.map.get_mut(&(coll, key.to_vec())) {
+                    r.prune(now);
+                    r.vars.remove(var);
+                    r.last = now;
                 }
             }
             return (None, None);
         }
-        let Some((r, _is_new)) = self.ensure(&mut map, coll, key, now) else {
-            return (None, Some("persistent collection key too large"));
+        let (r, _is_new) = match self.ensure(&mut inner, coll, key, now) {
+            Ok(x) => x,
+            Err(e) => return (None, Some(e)),
         };
         r.prune(now);
         // An expired variable is gone: its stale expiry must neither kill a
@@ -298,13 +381,18 @@ impl PersistStore {
         if key.len() > MAX_PERSIST_KEY || var.len() > MAX_PERSIST_VAR_NAME || period_secs == 0 {
             return None;
         }
-        let mut map = self.shard(coll, key).lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.shard(coll, key).lock().unwrap_or_else(|e| e.into_inner());
         let k = (coll, key.to_vec());
-        let r = map.get_mut(&k)?;
-        if now.duration_since(r.last) >= self.ttl {
-            map.remove(&k);
+        if inner
+            .map
+            .get(&k)
+            .is_some_and(|r| now.duration_since(r.last) >= self.ttl)
+        {
+            inner.remove(&k);
             return None;
         }
+        inner.touch(&k, self.protected_per_shard);
+        let r = inner.map.get_mut(&k)?;
         // Decay under the previously armed schedule first, then arm (or
         // re-arm) this one. Re-arming with the same schedule keeps the
         // original phase: ModSecurity recipes re-issue deprecatevar on
@@ -326,14 +414,18 @@ impl PersistStore {
         if key.len() > MAX_PERSIST_KEY || var.len() > MAX_PERSIST_VAR_NAME {
             return;
         }
-        let mut map = self.shard(coll, key).lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.shard(coll, key).lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let k = (coll, key.to_vec());
-        let Some(r) = map.get_mut(&k) else { return };
-        if now.duration_since(r.last) >= self.ttl {
-            map.remove(&k);
+        if inner
+            .map
+            .get(&k)
+            .is_some_and(|r| now.duration_since(r.last) >= self.ttl)
+        {
+            inner.remove(&k);
             return;
         }
+        let Some(r) = inner.map.get_mut(&k) else { return };
         r.prune(now);
         if secs == 0 {
             r.vars.remove(var);
@@ -356,7 +448,7 @@ impl PersistStore {
     pub fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).map.len())
             .sum()
     }
 }

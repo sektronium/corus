@@ -12,7 +12,7 @@ usage:
   corus bench -c <rules.conf> [-n requests] [-t threads]
   corus proxy -c <rules.conf> --listen 127.0.0.1:8080 --upstream 127.0.0.1:80
               [--workers 512] [--max-conns-per-ip 64] [--max-buffered-mb 1024]
-              [--body-min-rate 0] [--forwarded-for]
+              [--body-min-rate 0] [--trusted-chain] [--allow-connect]
               [--allow-encoded-bodies] [--reload-check-secs 0]
   corus version";
 
@@ -29,6 +29,7 @@ struct Args {
     max_buffered_mb: usize,
     body_min_rate: usize,
     forwarded_for: bool,
+    allow_connect: bool,
     allow_encoded: bool,
     reload_secs: u64,
 }
@@ -48,7 +49,12 @@ fn parse_args() -> Result<Args, String> {
         per_ip: 64,
         max_buffered_mb: 1024,
         body_min_rate: 0,
-        forwarded_for: false,
+        // Fail closed: the proxy is the edge by default, so client
+        // identity headers are dropped and replaced with the peer seen.
+        // Passing them through (--trusted-chain) is the explicit opt-in,
+        // matching the library default.
+        forwarded_for: true,
+        allow_connect: false,
         allow_encoded: false,
         reload_secs: 0,
     };
@@ -65,7 +71,10 @@ fn parse_args() -> Result<Args, String> {
             "--max-conns-per-ip" => a.per_ip = val()?.parse().map_err(|_| "bad --max-conns-per-ip")?,
             "--max-buffered-mb" => a.max_buffered_mb = val()?.parse().map_err(|_| "bad --max-buffered-mb")?,
             "--body-min-rate" => a.body_min_rate = val()?.parse().map_err(|_| "bad --body-min-rate")?,
+            // Accepted for compatibility; edge mode is already the default.
             "--forwarded-for" => a.forwarded_for = true,
+            "--trusted-chain" => a.forwarded_for = false,
+            "--allow-connect" => a.allow_connect = true,
             "--allow-encoded-bodies" => a.allow_encoded = true,
             "--reload-check-secs" => a.reload_secs = val()?.parse().map_err(|_| "bad --reload-check-secs")?,
             _ => return Err(format!("unknown argument {x}\n\n{USAGE}")),
@@ -370,6 +379,7 @@ fn main() -> ExitCode {
                 max_buffered: args.max_buffered_mb.saturating_mul(1 << 20),
                 body_min_rate: args.body_min_rate,
                 forwarded_for: args.forwarded_for,
+                allow_connect: args.allow_connect,
                 reject_encoded_bodies: !args.allow_encoded,
                 ..Default::default()
             };

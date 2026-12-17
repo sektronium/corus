@@ -104,31 +104,56 @@ pub enum Inconclusive {
 /// Instruction limit for patterns built at request time from macros: they can
 /// carry attacker data, so they get a much smaller budget than rule patterns.
 pub const DYN_PROG_LIMIT: usize = 20_000;
-const DYN_CACHE: usize = 16;
+/// Bounded cache of compiled dynamic patterns. Capacity must exceed
+/// plausible rotation sets: at 16 entries, rotating 17 macro-built
+/// patterns evicted the next-needed entry every time and recompiled
+/// on every request (measured 51-272x). 128 entries with a charged
+/// byte ceiling (compiled size, not just pattern length) keeps the
+/// retained memory bounded even for attacker-sized patterns.
+const DYN_CACHE: usize = 128;
+const DYN_CACHE_BYTES: usize = 16 << 20;
+const DYN_PATTERN_BYTES: usize = 4 << 20;
 
 /// One compiled (or failed) expanded pattern.
-type DynEntry = (Vec<u8>, Result<Arc<Regex>, String>);
+struct DynEntry {
+    hash: u64,
+    pat: Vec<u8>,
+    result: Result<Arc<Regex>, String>,
+    /// Charged retained bytes (pattern + compiled program estimate).
+    charge: usize,
+}
 
-/// Small cache of compiled dynamic patterns (successes and failures).
+/// Small cache of compiled dynamic patterns (successes and failures),
+/// LRU-evicted under entry-count and charged-byte ceilings.
 #[derive(Default)]
 pub struct DynCache(std::sync::Mutex<Vec<DynEntry>>);
 
 /// Largest dynamic pattern accepted: the pattern can carry request
 /// data, and the cache retains it, so an unbounded pattern is a
-/// retained-memory amplifier (16 entries x body size).
+/// retained-memory amplifier (entries x body size).
 pub const DYN_PATTERN_LIMIT: usize = 64 << 10;
-const DYN_CACHE_BYTES: usize = 1 << 20;
+
+fn dyn_hash(pat: &[u8]) -> u64 {
+    // FNV-1a; only a pre-filter for the exact byte comparison.
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ pat.len() as u64;
+    for &b in pat {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 impl DynCache {
     fn get(&self, pat: &[u8]) -> Result<Arc<Regex>, String> {
         if pat.len() > DYN_PATTERN_LIMIT {
             return Err(format!("dynamic pattern too large ({} bytes)", pat.len()));
         }
+        let hash = dyn_hash(pat);
         {
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = g.iter().position(|(p, _)| p.as_slice() == pat) {
+            if let Some(i) = g.iter().position(|e| e.hash == hash && e.pat.as_slice() == pat) {
                 let e = g.remove(i);
-                let r = e.1.clone();
+                let r = e.result.clone();
                 g.push(e);
                 return r;
             }
@@ -138,12 +163,28 @@ impl DynCache {
         let r = Regex::with_limits(pat, DYN_PROG_LIMIT, 256 << 10)
             .map(Arc::new)
             .map_err(|e| e.to_string());
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = g.iter().position(|(p, _)| p.as_slice() == pat) {
-            return g[i].1.clone();
+        let charge = match &r {
+            Ok(re) => re.estimated_bytes().max(pat.len()),
+            Err(_) => pat.len() + 64,
+        };
+        if charge > DYN_CACHE_BYTES {
+            // Too large to retain without evicting everything else.
+            return r;
         }
-        g.push((pat.to_vec(), r.clone()));
-        while g.len() > DYN_CACHE || g.iter().map(|(p, _)| p.len()).sum::<usize>() > DYN_CACHE_BYTES {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = g.iter().position(|e| e.hash == hash && e.pat.as_slice() == pat) {
+            return g[i].result.clone();
+        }
+        g.push(DynEntry {
+            hash,
+            pat: pat.to_vec(),
+            result: r.clone(),
+            charge,
+        });
+        while g.len() > DYN_CACHE
+            || g.iter().map(|e| e.charge).sum::<usize>() > DYN_CACHE_BYTES
+            || g.iter().map(|e| e.pat.len()).sum::<usize>() > DYN_PATTERN_BYTES
+        {
             let _ = g.remove(0);
         }
         r
@@ -240,6 +281,75 @@ fn kmp_table(n: &[u8]) -> Result<Vec<u32>, Inconclusive> {
     Ok(table)
 }
 
+/// Scans candidate start positions for a short needle (<= 16 bytes)
+/// in `[0, haystack.len() + 1 - needle.len())`, invoking `f` on each
+/// candidate in order until it returns true. Candidates are filtered
+/// by a SWAR pair match on the needle's first and last bytes: a
+/// first-byte-only scan degrades to a compare per position when the
+/// first byte is dense (measured 3.8 ns/B on a 1 MiB run of the
+/// needle's first byte), while the pair mask is zero there and the
+/// scan stays at word rate. The transaction budget is checked every
+/// 8 KiB of candidate starts (first window 8191, as before).
+fn scan_short_candidates<F: FnMut(usize) -> bool>(h: &[u8], n: &[u8], mut f: F) -> Result<bool, Inconclusive> {
+    use crate::byteset::byte_eq_mask;
+    let limit = h.len() + 1 - n.len();
+    let d = if n.len() >= 2 { n.len() - 1 } else { 0 };
+    let (b0, b1) = (n[0], n[d]);
+    let mut base = 0usize;
+    let mut window = 8191usize;
+    while base < limit {
+        let end = limit.min(base + window);
+        window = 8192;
+        let mut i = base;
+        while i + 32 <= end && i + d + 32 <= h.len() {
+            let mut masks = [0u64; 4];
+            let mut any = 0u64;
+            for (k, m) in masks.iter_mut().enumerate() {
+                let w0 = u64::from_le_bytes(h[i + k * 8..i + k * 8 + 8].try_into().unwrap());
+                let w1 = u64::from_le_bytes(h[i + d + k * 8..i + d + k * 8 + 8].try_into().unwrap());
+                *m = byte_eq_mask(w0, b0) & byte_eq_mask(w1, b1);
+                any |= *m;
+            }
+            if any != 0 {
+                for (k, mut m) in masks.into_iter().enumerate() {
+                    while m != 0 {
+                        let at = i + k * 8 + (m.trailing_zeros() as usize) / 8;
+                        if f(at) {
+                            return Ok(true);
+                        }
+                        m &= m - 1;
+                    }
+                }
+            }
+            i += 32;
+        }
+        while i + 8 <= end && i + d + 8 <= h.len() {
+            let w0 = u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(h[i + d..i + d + 8].try_into().unwrap());
+            let mut m = byte_eq_mask(w0, b0) & byte_eq_mask(w1, b1);
+            while m != 0 {
+                let at = i + (m.trailing_zeros() as usize) / 8;
+                if f(at) {
+                    return Ok(true);
+                }
+                m &= m - 1;
+            }
+            i += 8;
+        }
+        while i < end {
+            if h[i] == b0 && h[i + d] == b1 && f(i) {
+                return Ok(true);
+            }
+            i += 1;
+        }
+        base = end;
+        if base < limit {
+            crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
+        }
+    }
+    Ok(false)
+}
+
 fn find_checked(h: &[u8], n: &[u8]) -> Result<Option<usize>, Inconclusive> {
     if n.is_empty() {
         return Ok(Some(0));
@@ -248,53 +358,20 @@ fn find_checked(h: &[u8], n: &[u8]) -> Result<Option<usize>, Inconclusive> {
         return Ok(None);
     }
     if n.len() <= 16 {
-        // Short (rule-literal) needle: first-byte scan with slice
-        // compare, no KMP table allocation. Work is bounded by
-        // 16 comparisons per haystack byte in the worst case, and
-        // the budget is checked at the same 8 KiB cadence (the scan
-        // window is capped so a candidate-free haystack still
-        // reaches a check).
-        let mut base = 0usize;
-        let mut checked_at = 0usize;
-        // First index where the old per-byte KMP ticker checked the
-        // budget (before byte 8191, then every 8192): a result that
-        // crosses it is never returned without a check first.
-        let mut next_check = 8191usize;
-        while base + n.len() <= h.len() {
-            let limit = h.len() + 1 - n.len();
-            let window_end = limit.min(base + 8192);
-            let Some(p) = h[base..window_end].iter().position(|&b| b == n[0]) else {
-                if window_end >= limit {
-                    if h.len() > next_check {
-                        crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-                    }
-                    return Ok(None);
-                }
-                base = window_end;
-                checked_at = base;
-                crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-                continue;
-            };
-            let at = base + p;
-            if at - checked_at >= 8192 {
-                checked_at = at;
-                crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-            }
-            if at + n.len() > next_check {
-                crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-                while next_check < at + n.len() {
-                    next_check += 8192;
-                }
-            }
+        // Short (rule-literal) needle: SWAR candidate scan, no KMP
+        // table allocation. Work is bounded by the candidate count;
+        // the pair filter keeps dense-first-byte haystacks at word
+        // rate instead of a compare per position.
+        let mut found = None;
+        scan_short_candidates(h, n, |at| {
             if h[at..at + n.len()] == *n {
-                return Ok(Some(at));
+                found = Some(at);
+                true
+            } else {
+                false
             }
-            base = at + 1;
-        }
-        if h.len() > next_check {
-            crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-        }
-        return Ok(None);
+        })?;
+        return Ok(found);
     }
     let table = kmp_table(n)?;
     let mut ticker = crate::budget::Ticker::new(8192);
@@ -321,53 +398,13 @@ fn find_word_checked(h: &[u8], n: &[u8]) -> Result<bool, Inconclusive> {
         return Ok(false);
     }
     if n.len() <= 16 {
-        // Same short-needle scan as find_checked, checking every
-        // (overlapping) occurrence's word boundaries.
-        let mut base = 0usize;
-        let mut checked_at = 0usize;
-        // First index where the old per-byte KMP ticker checked the
-        // budget (before byte 8191, then every 8192): a result that
-        // crosses it is never returned without a check first.
-        let mut next_check = 8191usize;
-        while base + n.len() <= h.len() {
-            let limit = h.len() + 1 - n.len();
-            let window_end = limit.min(base + 8192);
-            let Some(p) = h[base..window_end].iter().position(|&b| b == n[0]) else {
-                if window_end >= limit {
-                    if h.len() > next_check {
-                        crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-                    }
-                    return Ok(false);
-                }
-                base = window_end;
-                checked_at = base;
-                crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-                continue;
-            };
-            let at = base + p;
-            if at - checked_at >= 8192 {
-                checked_at = at;
-                crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-            }
-            if at + n.len() > next_check {
-                crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-                while next_check < at + n.len() {
-                    next_check += 8192;
-                }
-            }
-            if h[at..at + n.len()] == *n {
-                let before = at == 0 || !is_word_byte(h[at - 1]);
-                let after = at + n.len() >= h.len() || !is_word_byte(h[at + n.len()]);
-                if before && after {
-                    return Ok(true);
-                }
-            }
-            base = at + 1;
-        }
-        if h.len() > next_check {
-            crate::budget::check().map_err(|_| Inconclusive::Timeout)?;
-        }
-        return Ok(false);
+        // Same short-needle SWAR scan, checking every (overlapping)
+        // occurrence's word boundaries.
+        return scan_short_candidates(h, n, |at| {
+            h[at..at + n.len()] == *n
+                && (at == 0 || !is_word_byte(h[at - 1]))
+                && (at + n.len() >= h.len() || !is_word_byte(h[at + n.len()]))
+        });
     }
     let table = kmp_table(n)?;
     let mut ticker = crate::budget::Ticker::new(8192);
@@ -676,6 +713,23 @@ impl Operator {
         expand: &dyn Fn(&Macro) -> Vec<u8>,
         capture: bool,
     ) -> Result<(bool, Option<Capture>), Inconclusive> {
+        self.eval_checked_pf(input, expand, capture, None)
+    }
+
+    /// [`Operator::eval_checked`] with the verdict of a shared literal
+    /// scan for a static @rx or @pm: `Some(false)` = none of the regex's
+    /// prefilter literals (or of the phrases) occurs in `input` (no match,
+    /// the operator is not run), `Some(true)` = one does (the regex runs
+    /// without its own scan; @pm runs to report the phrase), `None` = no
+    /// shared scan (the operator scans by itself).
+    /// Negation is applied after, exactly as without the shared scan.
+    pub fn eval_checked_pf(
+        &self,
+        input: &[u8],
+        expand: &dyn Fn(&Macro) -> Vec<u8>,
+        capture: bool,
+        pf: Option<bool>,
+    ) -> Result<(bool, Option<Capture>), Inconclusive> {
         // Large inputs: never start (or silently finish) an operator past
         // the deadline. A no-match decided after expiry is inconclusive,
         // not a pass; an exact match stands and the phase-end check in
@@ -683,7 +737,11 @@ impl Operator {
         if input.len() > 8192 && crate::budget::expired() {
             return Err(Inconclusive::Timeout);
         }
-        let (m, cap) = self.eval_raw(input, expand, capture)?;
+        let (m, cap) = match (&self.kind, pf) {
+            (OpKind::Rx(_) | OpKind::Pm(_), Some(false)) => (false, None),
+            (OpKind::Rx(re), Some(true)) => rx_unfiltered(re, input, capture)?,
+            _ => self.eval_raw(input, expand, capture)?,
+        };
         if !m && input.len() > 8192 && crate::budget::expired() {
             return Err(Inconclusive::Timeout);
         }
@@ -812,10 +870,30 @@ impl Operator {
 }
 
 fn rx(re: &Regex, input: &[u8], capture: bool) -> Result<(bool, Option<Capture>), Inconclusive> {
+    rx_impl(re, input, capture, false)
+}
+
+/// [`rx`] for an input where a shared scan already found one of the
+/// regex's prefilter literals.
+fn rx_unfiltered(re: &Regex, input: &[u8], capture: bool) -> Result<(bool, Option<Capture>), Inconclusive> {
+    rx_impl(re, input, capture, true)
+}
+
+fn rx_impl(re: &Regex, input: &[u8], capture: bool, unfiltered: bool) -> Result<(bool, Option<Capture>), Inconclusive> {
     if !capture {
-        return Ok((re.try_is_match(input).map_err(|_| Inconclusive::Timeout)?, None));
+        let m = if unfiltered {
+            re.try_is_match_unfiltered(input)
+        } else {
+            re.try_is_match(input)
+        };
+        return Ok((m.map_err(|_| Inconclusive::Timeout)?, None));
     }
-    Ok(match re.try_captures(input).map_err(|_| Inconclusive::Timeout)? {
+    let c = if unfiltered {
+        re.try_captures_unfiltered(input)
+    } else {
+        re.try_captures(input)
+    };
+    Ok(match c.map_err(|_| Inconclusive::Timeout)? {
         Some(c) => (
             true,
             Some(

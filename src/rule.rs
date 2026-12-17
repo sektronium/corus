@@ -208,6 +208,10 @@ pub struct Rule {
     pub op: Operator,
     pub transforms: Vec<Transform>,
     pub chain_id: u32,
+    /// Slot of this rule's static @rx/@pm literal set in the shared
+    /// literal scan of its transformation chain (set by
+    /// `WafBuilder::build`).
+    pub pf_slot: Option<u32>,
     pub disruptive: Option<Disruptive>,
     pub status: Option<u16>,
     pub flow: Option<Flow>,
@@ -372,7 +376,44 @@ fn lower_name_template(name: &str) -> String {
     out
 }
 
+/// Validates every `%{...}` macro in an action value at load time. An
+/// unknown variable used to expand to a literal/empty string in silence
+/// (`msg:'%{BOGUS.x}'`, `setvar:tx.x=%{NOPE}`), so a typo'd rule loaded
+/// and quietly did something other than what it says. A key on a scalar
+/// variable (`%{REQUEST_METHOD.x}`) is likewise a load error.
+pub fn validate_macros(s: &str) -> Result<(), String> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'%' && b[i + 1] == b'{' {
+            let Some(end) = s[i + 2..].find('}') else {
+                return Err(format!("unterminated macro in {s:?}"));
+            };
+            let inner = &s[i + 2..i + 2 + end];
+            let (name, key) = match inner.find(['.', ':']) {
+                Some(p) => (&inner[..p], Some(&inner[p + 1..])),
+                None => (inner, None),
+            };
+            let kind = VarKind::from_name(name.trim()).ok_or_else(|| format!("unknown macro variable %{{{inner}}}"))?;
+            if key.is_some_and(|k| k.is_empty()) {
+                return Err(format!("macro %{{{inner}}} has an empty key"));
+            }
+            if key.is_some() && !kind.is_collection() {
+                return Err(format!(
+                    "macro %{{{inner}}}: {} is not a collection and takes no key",
+                    kind.name()
+                ));
+            }
+            i += 2 + end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 fn parse_setvar(v: &str) -> Result<NdAction, String> {
+    validate_macros(v)?;
     let v = v.trim();
     let (del, v) = match v.strip_prefix('!') {
         Some(r) => (true, r),
@@ -462,7 +503,23 @@ fn parse_ctl(v: &str) -> Result<Ctl, String> {
             }
             Ctl::AuditLogParts(val.to_string())
         }
-        "debugloglevel" | "hashengine" | "hashenforcement" => Ctl::Ignored,
+        // Values matching actual behaviour load; divergent values are
+        // load errors instead of silently ignored ctl actions.
+        "debugloglevel" => {
+            if val.parse::<u64>().map_err(|_| "invalid debugLogLevel")? != 0 {
+                return Err("ctl:debugLogLevel is not supported (only 0)".into());
+            }
+            Ctl::Ignored
+        }
+        "hashengine" | "hashenforcement" => {
+            if on(val)? {
+                return Err(format!(
+                    "ctl:{}=On is not supported (CORUS refuses to silently diverge)",
+                    name.trim()
+                ));
+            }
+            Ctl::Ignored
+        }
         other => return Err(format!("ctl:{other} is not supported")),
     })
 }
@@ -496,6 +553,13 @@ pub struct ParsedActions {
 
 pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
     let mut p = ParsedActions::default();
+    // Singleton actions: a second occurrence used to silently overwrite
+    // the first (`deny,pass` loaded as pass, `status:403,status:404` as
+    // 404). That is a config typo, not an override mechanism: load error.
+    // Repeatable actions (tag, setvar, ctl, t, sanitize*) are exempt, as
+    // are the CRS idioms `nolog,auditlog` / `log,noauditlog` (separate
+    // log and auditlog axes).
+    let mut seen_singletons: Vec<&'static str> = Vec::new();
     for (name, v) in split_actions(s)? {
         let lname = name.to_ascii_lowercase();
         // Cheap arity validation: flag actions take no value, the rest
@@ -551,6 +615,30 @@ pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
         if VALUED.contains(&lname.as_str()) && v.trim().is_empty() {
             return Err(format!("action {name} requires a value"));
         }
+        let singleton: Option<&'static str> = match lname.as_str() {
+            "deny" | "drop" | "block" | "pass" | "allow" | "redirect" => Some("disruptive"),
+            "skip" | "skipafter" => Some("skip/skipAfter"),
+            "log" | "nolog" => Some("log/nolog"),
+            "auditlog" | "noauditlog" => Some("auditlog/noauditlog"),
+            "status" => Some("status"),
+            "msg" => Some("msg"),
+            "logdata" => Some("logdata"),
+            "severity" => Some("severity"),
+            "rev" => Some("rev"),
+            "ver" => Some("ver"),
+            "maturity" => Some("maturity"),
+            "accuracy" => Some("accuracy"),
+            "chain" => Some("chain"),
+            "capture" => Some("capture"),
+            "multimatch" => Some("multiMatch"),
+            _ => None,
+        };
+        if let Some(g) = singleton {
+            if seen_singletons.contains(&g) {
+                return Err(format!("duplicate {g} action ({name})"));
+            }
+            seen_singletons.push(g);
+        }
         match lname.as_str() {
             "id" => {
                 if p.id.is_some() {
@@ -564,8 +652,14 @@ pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
                 }
                 p.phase = Some(parse_phase(&v)?)
             }
-            "msg" => p.msg = Some(Macro::parse(&v)),
-            "logdata" => p.logdata = Some(Macro::parse(&v)),
+            "msg" => {
+                validate_macros(&v)?;
+                p.msg = Some(Macro::parse(&v))
+            }
+            "logdata" => {
+                validate_macros(&v)?;
+                p.logdata = Some(Macro::parse(&v))
+            }
             "tag" => p.tags.push(v),
             "severity" => p.severity = Some(severity(&v)?),
             "rev" => p.rev = v,
@@ -593,7 +687,10 @@ pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
                     o => return Err(format!("invalid allow:{o}")),
                 }))
             }
-            "redirect" => p.disruptive = Some(Disruptive::Redirect(Macro::parse(&v))),
+            "redirect" => {
+                validate_macros(&v)?;
+                p.disruptive = Some(Disruptive::Redirect(Macro::parse(&v)))
+            }
             "status" => {
                 p.status = Some(
                     v.trim()
@@ -608,6 +705,7 @@ pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
             "skipafter" => p.flow = Some(Flow::SkipAfter(v.trim().to_string())),
             "setvar" => p.actions.push(parse_setvar(&v)?),
             "expirevar" => {
+                validate_macros(&v)?;
                 let (n, secs) = v.split_once('=').ok_or("expirevar needs COLLECTION.name=seconds")?;
                 let (coll, name) = n.split_once('.').ok_or("expirevar needs COLLECTION.name")?;
                 let coll = VarKind::from_name(coll)
@@ -620,6 +718,7 @@ pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
                 });
             }
             "deprecatevar" => {
+                validate_macros(&v)?;
                 // deprecatevar:COLLECTION.var=decrement/period (CRS DOS
                 // rules): decay the counter instead of ignoring the action
                 // and letting it grow until the record TTL.
@@ -650,6 +749,7 @@ pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
                 });
             }
             "initcol" => {
+                validate_macros(&v)?;
                 let (coll, key) = v.split_once('=').ok_or("initcol needs COLLECTION=key")?;
                 let coll = VarKind::from_name(coll.trim())
                     .filter(|c| c.is_persistent())
@@ -659,8 +759,14 @@ pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
                     key: Macro::parse(key),
                 });
             }
-            "setuid" => p.actions.push(NdAction::SetUid(Macro::parse(&v))),
-            "setsid" => p.actions.push(NdAction::SetSid(Macro::parse(&v))),
+            "setuid" => {
+                validate_macros(&v)?;
+                p.actions.push(NdAction::SetUid(Macro::parse(&v)))
+            }
+            "setsid" => {
+                validate_macros(&v)?;
+                p.actions.push(NdAction::SetSid(Macro::parse(&v)))
+            }
             "ctl" => p.actions.push(NdAction::Ctl(parse_ctl(&v)?)),
             "capture" => p.capture = true,
             "multimatch" => p.multimatch = true,
@@ -693,13 +799,30 @@ pub fn parse_actions(s: &str) -> Result<ParsedActions, String> {
                 };
                 p.sanitize.push(Sanitize::MatchedBytes(n));
             }
-            // xmlns registers an XPath prefix; CORUS XML targets are
-            // only /* and //@*, so there is no prefix to register.
-            "xmlns" => {}
+            // xmlns registers an XPath prefix; CORUS XML targets take
+            // no prefix, so there is nothing to register -- but a
+            // malformed value is still a load error, not a silent no-op.
+            "xmlns" => {
+                let (prefix, uri) = v
+                    .split_once('=')
+                    .ok_or_else(|| format!("xmlns needs prefix=uri, got {v}"))?;
+                if prefix.trim().is_empty() || uri.trim().is_empty() {
+                    return Err(format!("xmlns needs prefix=uri, got {v}"));
+                }
+            }
             "exec" | "append" | "prepend" | "proxy" | "pause" | "setenv" | "setrsc" => {
                 return Err(format!("action {name} is not supported (unsafe or not applicable)"))
             }
             other => return Err(format!("unknown action {other}")),
+        }
+    }
+    // A redirect with a non-3xx status used to be silently rewritten to
+    // 302 at runtime: the configured status was a lie. Load error.
+    if matches!(p.disruptive, Some(Disruptive::Redirect(_))) {
+        if let Some(s) = p.status {
+            if !(300..400).contains(&s) {
+                return Err(format!("redirect status must be 3xx, got {s}"));
+            }
         }
     }
     Ok(p)

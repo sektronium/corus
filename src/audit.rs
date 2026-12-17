@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub struct AuditWriter {
-    out: Mutex<File>,
+    out: File,
     errors: AtomicU64,
     last_error: Mutex<Option<String>>,
 }
@@ -16,7 +16,7 @@ impl AuditWriter {
     pub fn open(path: &Path) -> std::io::Result<AuditWriter> {
         let f = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(AuditWriter {
-            out: Mutex::new(f),
+            out: f,
             errors: AtomicU64::new(0),
             last_error: Mutex::new(None),
         })
@@ -27,20 +27,53 @@ impl AuditWriter {
     /// silently swallowed -- a WAF that stops auditing must be visible.
     /// Unbuffered on purpose: every record was flushed immediately anyway,
     /// and a buffered writer would retry/duplicate after a failed flush.
+    ///
+    /// No lock around the write: the file is opened O_APPEND and the
+    /// whole line (plus newline, one vectored write, no copy) goes out
+    /// in a single write syscall in the normal case, so concurrent
+    /// writers append whole lines without serializing on a mutex --
+    /// the kernel's append positioning is the synchronization. Only a
+    /// partial write (disk full, signal) loops for the remainder.
     pub fn write(&self, line: &str) -> bool {
-        use std::io::Write;
-        let mut buf = Vec::with_capacity(line.len() + 1);
-        buf.extend_from_slice(line.as_bytes());
-        buf.push(b'\n');
-        let mut g = self.out.lock().unwrap_or_else(|e| e.into_inner());
-        match g.write_all(&buf) {
-            Ok(()) => true,
+        use std::io::{IoSlice, Write};
+        let slices = [IoSlice::new(line.as_bytes()), IoSlice::new(b"\n")];
+        let mut out = &self.out;
+        match out.write_vectored(&slices) {
+            Ok(n) if n == line.len() + 1 => true,
+            Ok(mut n) => {
+                // Partial write: finish the line, counting any error.
+                loop {
+                    let rest: Vec<u8> = slices.iter().flat_map(|s| s.iter().copied()).skip(n).collect();
+                    match out.write(&rest) {
+                        Ok(0) => {
+                            self.record_error("audit write returned 0 bytes");
+                            return false;
+                        }
+                        Ok(m) => {
+                            n += m;
+                            if n > line.len() {
+                                return true;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            self.record_error(&e.to_string());
+                            return false;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => self.write(line),
             Err(e) => {
-                self.errors.fetch_add(1, Ordering::Relaxed);
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                self.record_error(&e.to_string());
                 false
             }
         }
+    }
+
+    fn record_error(&self, msg: &str) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.to_string());
     }
 
     pub fn error_count(&self) -> u64 {

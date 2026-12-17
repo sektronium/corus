@@ -124,7 +124,11 @@ enum Visited {
 
 impl Visited {
     /// `None` when the memory budget refuses the initial allocation.
+    #[cfg(test)]
     fn new(entries: usize, step_cap: u64, res: &mut Reservation) -> Option<Visited> {
+        Self::with_hint(entries, step_cap, res, false)
+    }
+    fn with_hint(entries: usize, step_cap: u64, res: &mut Reservation, sparse_hint: bool) -> Option<Visited> {
         // Sparse for step-capped first attempts over a large entry
         // space (touched pairs are bounded by the cap; zeroing a
         // multi-MiB bitmap to find a greedy match in a few thousand
@@ -134,7 +138,7 @@ impl Visited {
         // and the per-call ceiling aborts to the Pike VM). Other exact
         // searches take the bitmap directly: bit tests beat hash
         // probes when most pairs are touched.
-        if entries > (1 << 20) && (step_cap <= (entries / 32) as u64 || entries / 8 > (8 << 20)) {
+        if entries > (1 << 20) && (sparse_hint || step_cap <= (entries / 32) as u64 || entries / 8 > (8 << 20)) {
             if !res.grow((1 << 12) * 4) {
                 return None;
             }
@@ -313,6 +317,20 @@ pub fn eligible(prog: &Program, input: &[u8]) -> bool {
         .is_some_and(|n| n <= MAX_ENTRIES)
 }
 
+/// Eligibility for a step-capped search whose visited set is sparse:
+/// touched pairs are bounded by the step cap (and the byte ceiling),
+/// not by the entry space, so the only hard limit is that a pair
+/// index fits the sparse set's u32 slot. This removes the cliff
+/// where a program x input product just over MAX_ENTRIES fell back
+/// to an O(program x input) Pike VM walk even though the greedy
+/// anchored match needs only O(input + program) steps.
+pub fn eligible_capped(prog: &Program, input: &[u8]) -> bool {
+    prog.insts
+        .len()
+        .checked_mul(input.len() + 1)
+        .is_some_and(|n| n <= u32::MAX as usize)
+}
+
 /// Pushes a frame, reserving stack growth from the budget first: a
 /// `\\w+` over 1 MiB of input would otherwise stack ~16 MiB of frames
 /// per concurrent search, unbounded. Consecutive frames for the same
@@ -364,13 +382,40 @@ pub fn search_capped(
     step_cap: u64,
     byte_cap: usize,
 ) -> Result<Option<bool>, Timeout> {
+    search_range(prog, input, caps, step_cap, byte_cap, None)
+}
+
+/// Anchored search at exactly `start` (assertions still see the full
+/// input context). Used after the DFA has proven the earliest match
+/// start: extraction then costs one DFS from that start instead of
+/// restarting at every position. Step-capped and sparse-visited;
+/// abort (`Ok(None)`) falls back to the exact unanchored search.
+pub fn search_anchored(
+    prog: &Program,
+    input: &[u8],
+    start: usize,
+    caps: &mut [u32],
+    step_cap: u64,
+    byte_cap: usize,
+) -> Result<Option<bool>, Timeout> {
+    search_range(prog, input, caps, step_cap, byte_cap, Some(start))
+}
+
+fn search_range(
+    prog: &Program,
+    input: &[u8],
+    caps: &mut [u32],
+    step_cap: u64,
+    byte_cap: usize,
+    anchored_start: Option<usize>,
+) -> Result<Option<bool>, Timeout> {
     let npos = input.len() + 1;
     let entries = prog.insts.len() * npos;
     let mut res = Reservation {
         bytes: 0,
         cap: byte_cap.min(MAX_CALL_BYTES),
     };
-    let Some(mut visited) = Visited::new(entries, step_cap, &mut res) else {
+    let Some(mut visited) = Visited::with_hint(entries, step_cap, &mut res, anchored_start.is_some()) else {
         return Ok(None);
     };
     let nslots = caps.len().min(prog.nslots);
@@ -394,8 +439,12 @@ pub fn search_capped(
         dsus = (0..prog.insts.len() * 2).map(|_| None).collect();
         runs = (0..prog.sets.len()).map(|_| None).collect();
     }
-    let last_start = if prog.anchored { 0 } else { input.len() };
-    for start in 0..=last_start {
+    let (first_start, last_start) = match anchored_start {
+        Some(s) => (s.min(input.len()), s.min(input.len())),
+        None if prog.anchored => (0, 0),
+        None => (0, input.len()),
+    };
+    for start in first_start..=last_start {
         for c in cur_caps.iter_mut() {
             *c = NONE;
         }

@@ -32,6 +32,12 @@ impl SparseSet {
         self.sparse[v as usize] = self.len as u32;
         self.len += 1;
     }
+    pub fn ensure(&mut self, n: usize) {
+        if self.dense.len() < n {
+            self.dense.resize(n, 0);
+            self.sparse.resize(n, 0);
+        }
+    }
     #[inline]
     pub fn clear(&mut self) {
         self.len = 0;

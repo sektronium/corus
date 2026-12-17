@@ -213,6 +213,7 @@ struct RecycledTx {
     single: Vec<Option<Cow<'static, [u8]>>>,
     colls: Vec<Coll>,
     tcache: HashMap<(u8, u32, u32), crate::eval::Cached, crate::eval::FxBuild>,
+    pfcache: HashMap<(u8, u32, u32), Arc<[u64]>, crate::eval::FxBuild>,
 }
 
 thread_local! {
@@ -282,6 +283,11 @@ pub struct Transaction {
     pub(crate) data: TxData,
     pub(crate) tcache: HashMap<(u8, u32, u32), crate::eval::Cached, crate::eval::FxBuild>,
     pub(crate) tcache_bytes: usize,
+    /// Shared literal scan results: (source, index, chain) -> bitset of
+    /// the chain's prefilter sets present in the transformed value.
+    /// Cleared on recycle: a bitset must never answer another
+    /// transaction.
+    pub(crate) pfcache: HashMap<(u8, u32, u32), Arc<[u64]>, crate::eval::FxBuild>,
     /// CPU time spent inside CORUS for this transaction (CorusTimeBudget).
     pub(crate) cpu_used: std::time::Duration,
     guard_depth: u8,
@@ -350,12 +356,19 @@ impl Transaction {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         let tx_id = format_tx_id(z ^ (z >> 31), n as u32);
         let c = &waf.config;
-        let (mut single, colls, tcache) = TX_POOL
+        let (mut single, colls, tcache, pfcache) = TX_POOL
             .try_with(|p| p.borrow_mut().pop())
             .ok()
             .flatten()
-            .map(|r| (r.single, r.colls, r.tcache))
-            .unwrap_or_else(|| (vec![None; NUM_VARS], vec![Vec::new(); NUM_VARS], HashMap::default()));
+            .map(|r| (r.single, r.colls, r.tcache, r.pfcache))
+            .unwrap_or_else(|| {
+                (
+                    vec![None; NUM_VARS],
+                    vec![Vec::new(); NUM_VARS],
+                    HashMap::default(),
+                    HashMap::default(),
+                )
+            });
         if c.web_app_id.is_empty() {
             single[VarKind::WebAppId as usize] = Some(Cow::Borrowed(b""));
         } else {
@@ -406,6 +419,7 @@ impl Transaction {
             data,
             tcache,
             tcache_bytes: 0,
+            pfcache,
             req_body_overflow: false,
             resp_body_overflow: false,
             req_body_audit: Vec::new(),
@@ -452,6 +466,7 @@ impl Transaction {
         let mut single = std::mem::take(&mut self.data.single);
         let mut colls = std::mem::take(&mut self.data.colls);
         let mut tcache = std::mem::take(&mut self.tcache);
+        let mut pfcache = std::mem::take(&mut self.pfcache);
         if single.len() != NUM_VARS || colls.len() != NUM_VARS {
             return;
         }
@@ -471,7 +486,16 @@ impl Transaction {
             if tcache.capacity() > 256 {
                 tcache.shrink_to(256);
             }
-            pool.push(RecycledTx { single, colls, tcache });
+            pfcache.clear();
+            if pfcache.capacity() > 256 {
+                pfcache.shrink_to(256);
+            }
+            pool.push(RecycledTx {
+                single,
+                colls,
+                tcache,
+                pfcache,
+            });
         });
     }
 
@@ -788,13 +812,23 @@ impl Transaction {
             }
             self.data.colls[VarKind::ArgsPath as usize] = path_args;
         }
+        // SecArgumentsLimit is a total: path parameters already parsed
+        // count against the query arguments still to come.
+        let remaining = self
+            .waf
+            .config
+            .arguments_limit
+            .saturating_sub(self.data.colls[VarKind::ArgsPath as usize].len());
         let mut args = Vec::new();
-        let r = body::parse_urlencoded(&t.query, self.waf.config.arguments_limit, &mut args);
+        let r = body::parse_urlencoded(&t.query, remaining, &mut args);
         if r.invalid_encoding {
             self.set(VarKind::UrlencodedError, "1");
         }
         if r.limit_reached {
             self.set(VarKind::ArgumentsLimitReached, "1");
+        }
+        if self.data.single[VarKind::ArgumentsLimitReached as usize].as_deref() == Some(b"1") {
+            self.anomaly("arguments_limit_reached");
         }
         self.data.colls[VarKind::ArgsGet as usize] = args;
     }
@@ -931,6 +965,11 @@ impl Transaction {
                 Some("malformed request-target")
             } else if tx.content_types > 1 {
                 Some("multiple Content-Type headers")
+            } else if tx.data.single[VarKind::ArgumentsLimitReached as usize].as_deref() == Some(b"1") {
+                // A GET/path argument flood is known in phase 1: block
+                // there instead of letting the request reach phase 2
+                // (or a connector that never runs phase 2 for GET).
+                Some("too many arguments")
             } else {
                 tx.pending_strict.take()
             };
@@ -1101,6 +1140,39 @@ impl Transaction {
         })
     }
 
+    /// Records an XML parse into the XML collection: text (`/*`),
+    /// attribute values (`//@*`), and -- separately, so XPath semantics
+    /// of `/*` stay exact -- comment and processing-instruction content
+    /// (`//comment()`, `//processing-instruction()`), each with an
+    /// anomaly so their presence is never silent. Returns the parse
+    /// error, if any, for the caller to surface.
+    fn absorb_xml(&mut self, r: body::xml::XmlResult) -> Option<String> {
+        if r.doctype {
+            self.anomaly("xml_doctype");
+        }
+        if r.internal_subset {
+            self.anomaly("xml_doctype_internal_subset");
+        }
+        if !r.comments.is_empty() {
+            self.anomaly("xml_comment");
+        }
+        if !r.pis.is_empty() {
+            self.anomaly("xml_processing_instruction");
+        }
+        let c = &mut self.data.colls[VarKind::Xml as usize];
+        c.push((b"/*".to_vec(), r.text));
+        for a in r.attrs {
+            c.push((b"//@*".to_vec(), a));
+        }
+        for a in r.comments {
+            c.push((b"//comment()".to_vec(), a));
+        }
+        for a in r.pis {
+            c.push((b"//processing-instruction()".to_vec(), a));
+        }
+        r.error
+    }
+
     fn process_body(&mut self) -> Option<Interruption> {
         let full = std::mem::take(&mut self.data.req_body);
         let inspect = self.data.req_body_inspect.min(full.len());
@@ -1110,13 +1182,19 @@ impl Transaction {
         let proc = self.select_processor();
         let mut set_body_var = self.force_body_var;
         let mut no_files_size = body.len();
+        // SecArgumentsLimit is a total across GET, path and POST
+        // arguments: body arguments only get what is left.
+        let args_remaining = cfg
+            .arguments_limit
+            .saturating_sub(self.data.colls[VarKind::ArgsGet as usize].len())
+            .saturating_sub(self.data.colls[VarKind::ArgsPath as usize].len());
         if let Some((p, ct, params)) = proc {
             self.set(VarKind::ReqbodyProcessor, p.name());
             match p {
                 BodyProcessor::UrlEncoded => {
                     set_body_var = true;
                     let mut args = Vec::new();
-                    let r = body::parse_urlencoded(body, cfg.arguments_limit, &mut args);
+                    let r = body::parse_urlencoded(body, args_remaining, &mut args);
                     if r.invalid_encoding {
                         self.set(VarKind::UrlencodedError, "1");
                     }
@@ -1132,7 +1210,7 @@ impl Transaction {
                     let r = body::json::parse(
                         body,
                         cfg.json_depth_limit,
-                        cfg.arguments_limit,
+                        args_remaining,
                         // flattening budget proportional to the body (no 4x amplification of the limit)
                         body.len()
                             .saturating_mul(4)
@@ -1157,18 +1235,7 @@ impl Transaction {
                 }
                 BodyProcessor::Xml => {
                     let r = body::xml::parse(body, cfg.json_depth_limit);
-                    if r.doctype {
-                        self.anomaly("xml_doctype");
-                    }
-                    if r.internal_subset {
-                        self.anomaly("xml_doctype_internal_subset");
-                    }
-                    let c = &mut self.data.colls[VarKind::Xml as usize];
-                    c.push((b"/*".to_vec(), r.text));
-                    for a in r.attrs {
-                        c.push((b"//@*".to_vec(), a));
-                    }
-                    if let Some(e) = r.error {
+                    if let Some(e) = self.absorb_xml(r) {
                         self.body_error(&e);
                     }
                 }
@@ -1176,7 +1243,78 @@ impl Transaction {
                 BodyProcessor::Raw => set_body_var = true,
             }
         } else if !body.is_empty() {
+            // No processor selected: missing or unknown Content-Type.
+            // This used to leave ARGS blind with zero anomaly -- the
+            // backend may still parse the body as a form, JSON or XML
+            // (frameworks routinely sniff), so the WAF must look too.
+            // Fail-closed fallback: record the anomaly, parse as
+            // urlencoded into ARGS_POST, additionally sniff JSON/XML
+            // shapes into their collections, and expose REQUEST_BODY.
+            // An explicit ctl:requestBodyProcessor=RAW is the operator's
+            // choice and does not take this path.
             set_body_var = true;
+            if self.header(b"content-type").is_none() {
+                self.anomaly("missing_content_type");
+            } else {
+                self.anomaly("unknown_content_type");
+            }
+            let mut args = Vec::new();
+            let r = body::parse_urlencoded(body, args_remaining, &mut args);
+            if r.invalid_encoding {
+                self.set(VarKind::UrlencodedError, "1");
+            }
+            if r.limit_reached {
+                self.set(VarKind::ArgumentsLimitReached, "1");
+                self.anomaly("arguments_limit_reached");
+            }
+            self.data.colls[VarKind::ArgsPost as usize] = args;
+            let sniff = body
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(body)
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .map(|p| {
+                    let b = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+                    &b[p..]
+                })
+                .unwrap_or(b"");
+            match sniff.first() {
+                Some(b'{' | b'[') => {
+                    let left = args_remaining.saturating_sub(self.data.colls[VarKind::ArgsPost as usize].len());
+                    let r = body::json::parse(
+                        body,
+                        cfg.json_depth_limit,
+                        left,
+                        body.len()
+                            .saturating_mul(4)
+                            .clamp(64 << 10, cfg.request_body_limit.saturating_mul(4)),
+                    );
+                    if r.error.is_none() {
+                        if r.bom {
+                            self.anomaly("json_bom");
+                        }
+                        if r.duplicate_key {
+                            self.anomaly("json_duplicate_key");
+                        }
+                        if r.name_collision {
+                            self.anomaly("json_name_collision");
+                        }
+                        if r.limit_reached {
+                            self.set(VarKind::ArgumentsLimitReached, "1");
+                            self.anomaly("arguments_limit_reached");
+                        }
+                        self.data.colls[VarKind::ArgsPost as usize].extend(r.args);
+                    }
+                }
+                Some(b'<') => {
+                    let r = body::xml::parse(body, cfg.json_depth_limit);
+                    if r.error.is_some() {
+                        self.anomaly("xml_sniff_error");
+                    }
+                    let _ = self.absorb_xml(r);
+                }
+                _ => {}
+            }
         }
         if self.req_body_overflow {
             self.anomaly("request_body_truncated");
@@ -1237,7 +1375,8 @@ impl Transaction {
                 return;
             }
         };
-        let get_args = self.data.colls[VarKind::ArgsGet as usize].len();
+        let get_args =
+            self.data.colls[VarKind::ArgsGet as usize].len() + self.data.colls[VarKind::ArgsPath as usize].len();
         let lim = multipart::Limits {
             max_fields: cfg.arguments_limit.saturating_sub(get_args),
             max_files: cfg.upload_file_limit,
@@ -1387,12 +1526,13 @@ impl Transaction {
             // an invalid type may be sniffed as HTML by browsers: inspect it
             mt.is_empty()
                 || body::suspicious_media_type(ct)
-                || self
-                    .waf
-                    .config
-                    .response_body_mime_types
-                    .iter()
-                    .any(|m| m.as_bytes() == mt.as_slice())
+                || self.waf.config.response_body_mime_types.iter().any(|m| {
+                    // Exact type, or a `type/*` / `*/*` wildcard.
+                    m.as_bytes() == mt.as_slice()
+                        || m.strip_suffix("/*").is_some_and(|t| {
+                            t == "*" || mt.strip_prefix(t.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"))
+                        })
+                })
         })
     }
 

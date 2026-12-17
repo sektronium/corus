@@ -13,6 +13,13 @@ use std::sync::Arc;
 
 /// Maximum bytes kept in the per-transaction transformation cache.
 const TCACHE_BUDGET: usize = 8 << 20;
+/// Values from this size on use the chain's shared literal scan (one
+/// pass answers every @rx/@pm literal set of the chain); smaller values
+/// keep the per-regex scan, which is cheaper than a hash lookup there.
+const SHARED_SCAN_MIN: usize = 256;
+/// Bound on cached shared-scan bitsets per transaction; past it the
+/// scan still runs, it is just not retained.
+const PFCACHE_MAX_ENTRIES: usize = 8192;
 /// TX collection bounds (setvar with attacker-influenced names/values).
 const MAX_TX_KEYS: usize = 20_000;
 const MAX_TX_BYTES: usize = 16 << 20;
@@ -337,8 +344,80 @@ impl Transaction {
         self.removed.iter().any(|s| s.matches(meta))
     }
 
+    /// Auto-initializes a persistent collection from its natural identity
+    /// (IP = REMOTE_ADDR, RESOURCE = REQUEST_FILENAME, GLOBAL = the shared
+    /// record, SESSION/USER = the id established by setsid/setuid or auth).
+    /// A `setvar:ip.hits=+1` without a preceding `initcol` used to be a
+    /// silently dead counter: the write vanished and the rate-limit rule
+    /// behind it never fired. Now the counter counts. When no identity
+    /// exists (SESSION/USER with no id) there is no safe bucket to invent
+    /// -- a shared one would let one client exhaust another's counter --
+    /// so the action fails closed instead: anomaly + inconclusive.
+    fn ensure_pcoll(&mut self, coll: VarKind) -> bool {
+        if self.data.pcolls.contains_key(&coll) {
+            return true;
+        }
+        let key: Option<Vec<u8>> = match coll {
+            VarKind::Ip => self.data.scalar_slice(VarKind::RemoteAddr).map(|v| v.to_vec()),
+            VarKind::Session => self.data.scalar_slice(VarKind::SessionId).map(|v| v.to_vec()),
+            VarKind::User => self
+                .data
+                .scalar_slice(VarKind::UserId)
+                .or_else(|| self.data.scalar_slice(VarKind::RemoteUser))
+                .map(|v| v.to_vec()),
+            VarKind::Global => Some(b"global".to_vec()),
+            VarKind::Resource => self
+                .data
+                .scalar_slice(VarKind::RequestFilename)
+                .or_else(|| self.data.scalar_slice(VarKind::RequestUri))
+                .map(|v| v.to_vec()),
+            _ => None,
+        };
+        match key {
+            Some(k) if !k.is_empty() && k.len() <= crate::persist::MAX_PERSIST_KEY => {
+                let snap = self.waf.persist.load(coll, &k);
+                self.data.pcolls.insert(coll, (k, snap));
+                true
+            }
+            _ => {
+                self.anomaly("persist_not_initialized");
+                self.inconclusive.get_or_insert_with(|| {
+                    format!(
+                        "{} collection used without initcol and no identity to auto-initialize from",
+                        coll.name()
+                    )
+                });
+                false
+            }
+        }
+    }
+
+    /// Auto-initializes every persistent collection a macro reads, so
+    /// `%{IP.hits}` sees the same record a later `setvar:ip.hits` writes.
+    fn ensure_macro_pcolls(&mut self, m: &Macro) {
+        for p in &m.parts {
+            if let Part::Var { kind, .. } = p {
+                if kind.is_persistent() {
+                    self.ensure_pcoll(*kind);
+                }
+            }
+        }
+    }
+
     /// Evaluates one link of a rule. Returns the matches (immutable phase).
     fn match_link(&mut self, rule: &Rule, starter: &RuleMeta, phase: u8) -> Vec<Match> {
+        // Reading a persistent collection auto-initializes it (see
+        // ensure_pcoll): a check-then-increment counter must see the
+        // record previous transactions wrote, not an empty collection.
+        for spec in &rule.target.specs {
+            if spec.kind.is_persistent() {
+                self.ensure_pcoll(spec.kind);
+            }
+        }
+        match &rule.op.kind {
+            OpKind::Str(_, arg) | OpKind::Num(_, arg) | OpKind::RxDyn(arg, _) => self.ensure_macro_pcolls(arg),
+            _ => {}
+        }
         let waf = &self.waf;
         let chain: &[Transform] = &waf.chains[rule.chain_id as usize];
         let removed_targets: Vec<(VarKind, Option<Selector>)> = if self.removed_targets.is_empty() {
@@ -360,6 +439,10 @@ impl Transaction {
         let data = &self.data;
         let tcache = &mut self.tcache;
         let tcache_bytes = &mut self.tcache_bytes;
+        let pfcache = &mut self.pfcache;
+        let pf_set = rule
+            .pf_slot
+            .zip(waf.pf_sets.get(rule.chain_id as usize).and_then(|s| s.as_ref()));
         let mut items = Vec::new();
         let cacheable = waf.chain_shared[rule.chain_id as usize];
         if rule.target.specs.is_empty() {
@@ -486,7 +569,37 @@ impl Transaction {
                     }
                 },
             };
-            let (m, cap) = match rule.op.eval_checked(transformed.as_slice(), &expand, rule.capture) {
+            // Shared literal scan of this value for every @rx/@pm literal
+            // set of the chain, computed once per (value, chain) and
+            // cached. A budget expiry during the scan is inconclusive,
+            // exactly like one inside the operator: fail closed.
+            let pf = match (pf_set, it.cache.filter(|_| cacheable)) {
+                (Some((slot, set)), Some((tag, idx))) if transformed.as_slice().len() >= SHARED_SCAN_MIN => {
+                    let key = (tag, idx, rule.chain_id);
+                    let bits = match pfcache.get(&key) {
+                        Some(b) => b.clone(),
+                        None => match set.scan(transformed.as_slice()) {
+                            Ok(b) => {
+                                let b: Arc<[u64]> = Arc::from(b);
+                                if pfcache.len() < PFCACHE_MAX_ENTRIES {
+                                    pfcache.insert(key, b.clone());
+                                }
+                                b
+                            }
+                            Err(_) => {
+                                self.budget_hit = true;
+                                break;
+                            }
+                        },
+                    };
+                    Some(bits[slot as usize / 64] >> (slot % 64) & 1 == 1)
+                }
+                _ => None,
+            };
+            let (m, cap) = match rule
+                .op
+                .eval_checked_pf(transformed.as_slice(), &expand, rule.capture, pf)
+            {
                 Ok(r) => r,
                 Err(Inconclusive::Timeout) => {
                     self.budget_hit = true;
@@ -586,13 +699,36 @@ impl Transaction {
     }
 
     fn run_action(&mut self, a: &NdAction, meta: &RuleMeta, phase: u8) {
+        // Macros may read persistent collections; auto-initialize those
+        // records before expanding so the read is not silently empty.
+        match a {
+            NdAction::SetVar { name, value, .. } => {
+                self.ensure_macro_pcolls(name);
+                self.ensure_macro_pcolls(value);
+            }
+            NdAction::ExpireVar { name, secs, .. } => {
+                self.ensure_macro_pcolls(name);
+                self.ensure_macro_pcolls(secs);
+            }
+            NdAction::DeprecateVar {
+                name, amount, period, ..
+            } => {
+                self.ensure_macro_pcolls(name);
+                self.ensure_macro_pcolls(amount);
+                self.ensure_macro_pcolls(period);
+            }
+            NdAction::InitCol { key, .. } => self.ensure_macro_pcolls(key),
+            NdAction::SetUid(m) | NdAction::SetSid(m) => self.ensure_macro_pcolls(m),
+            NdAction::Ctl(_) => {}
+        }
         match a {
             NdAction::SetVar { coll, name, op, value } => {
                 let n = self.data.expand(name, Some(meta), phase).to_ascii_lowercase();
                 let v = self.data.expand(value, Some(meta), phase);
                 if *coll == VarKind::Tx {
                     self.tx_setvar(&n, *op, &v);
-                } else if let Some((key, local)) = self.data.pcolls.get_mut(coll) {
+                } else if self.ensure_pcoll(*coll) {
+                    let (key, local) = self.data.pcolls.get_mut(coll).expect("ensured above");
                     let (nv, rejected) = self.waf.persist.update_checked(*coll, key, &n, *op, &v);
                     match nv {
                         Some(nv) => {
@@ -606,22 +742,19 @@ impl Transaction {
                         self.anomaly("persist_bound_rejected");
                         self.inconclusive.get_or_insert_with(|| reason.to_string());
                     }
-                } else {
-                    // setvar on a collection that was never initcol'd:
-                    // visible anomaly instead of a silent no-op counter.
-                    self.anomaly("persist_not_initialized");
                 }
+                // ensure_pcoll failure already recorded anomaly +
+                // inconclusive (fail-closed at phase end).
             }
             NdAction::ExpireVar { coll, name, secs } => {
                 let n = self.data.expand(name, Some(meta), phase).to_ascii_lowercase();
                 let s = crate::operators::atoi(&self.data.expand(secs, Some(meta), phase)).max(0) as u64;
-                if let Some((key, local)) = self.data.pcolls.get_mut(coll) {
+                if self.ensure_pcoll(*coll) {
+                    let (key, local) = self.data.pcolls.get_mut(coll).expect("ensured above");
                     self.waf.persist.expire(*coll, key, &n, s);
                     if s == 0 {
                         local.remove(&n);
                     }
-                } else {
-                    self.anomaly("persist_not_initialized");
                 }
             }
             NdAction::DeprecateVar {
@@ -640,7 +773,8 @@ impl Transaction {
                     .filter(|p| *p >= 1);
                 match (dec, per) {
                     (Some(dec), Some(per)) => {
-                        if let Some((key, local)) = self.data.pcolls.get_mut(coll) {
+                        if self.ensure_pcoll(*coll) {
+                            let (key, local) = self.data.pcolls.get_mut(coll).expect("ensured above");
                             match self.waf.persist.deprecate(*coll, key, &n, dec, per) {
                                 Some(nv) => {
                                     local.insert(n, nv);
@@ -649,8 +783,6 @@ impl Transaction {
                                     local.remove(&n);
                                 }
                             }
-                        } else {
-                            self.anomaly("persist_not_initialized");
                         }
                     }
                     _ => {
@@ -738,17 +870,19 @@ impl Transaction {
         match self.allow {
             Some(AllowScope::All) if phase < 5 => {
                 // allow bypasses rules, never the CPU budget: body parsing
-                // after an allow still has to finish inside it.
+                // after an allow still has to finish inside it. It also
+                // never bypasses inconclusive evaluation: work that could
+                // not be decided exactly fails closed even here.
                 if self.budget_hit || crate::budget::expired() {
                     return self.budget_exhausted();
                 }
-                return None;
+                return self.resolve_inconclusive();
             }
             Some(AllowScope::Request) if phase <= 2 => {
                 if self.budget_hit || crate::budget::expired() {
                     return self.budget_exhausted();
                 }
-                return None;
+                return self.resolve_inconclusive();
             }
             _ => {}
         }
@@ -841,8 +975,23 @@ impl Transaction {
                         if phase < 5 && crate::budget::expired() {
                             return self.budget_exhausted();
                         }
+                        // allow also never swallows inconclusive
+                        // evaluation from an earlier rule in this phase:
+                        // resolve it (fail-closed in strict mode, anomaly
+                        // recorded otherwise) before honouring the allow.
+                        // Returning early with the flag still set let
+                        // allow / allow:request skip every later phase
+                        // that would have resolved it.
+                        if phase < 5 {
+                            if let Some(it) = self.resolve_inconclusive() {
+                                return Some(it);
+                            }
+                        }
                         return None;
                     }
+                    // DetectionOnly: allow must not stop the phase --
+                    // later rules still evaluate and log, and an
+                    // inconclusive flag is recorded at phase end.
                     None
                 }
                 Disruptive::Deny | Disruptive::Block => Some(Interruption {
@@ -902,6 +1051,12 @@ impl Transaction {
     }
 
     fn record_match(&mut self, rule: &Rule, phase: u8, acc: Vec<(Vec<u8>, Vec<u8>)>) {
+        if let Some(m) = &rule.meta.msg {
+            self.ensure_macro_pcolls(m);
+        }
+        if let Some(m) = &rule.meta.logdata {
+            self.ensure_macro_pcolls(m);
+        }
         let meta = &rule.meta;
         if let Some(s) = meta.severity {
             let cur = self.data.single[VarKind::HighestSeverity as usize]

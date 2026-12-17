@@ -20,6 +20,14 @@ pub struct XmlResult {
     /// Concatenated text content of the document (XPath string-value of /*).
     pub text: Vec<u8>,
     pub attrs: Vec<Vec<u8>>,
+    /// Comment contents (`//comment()`), kept out of `text` so `/*`
+    /// keeps exact XPath semantics while the content stays inspectable.
+    pub comments: Vec<Vec<u8>>,
+    /// Processing-instruction contents (`//processing-instruction()`),
+    /// excluding the XML declaration. A backend may act on these
+    /// (stylesheet, server-side handlers), so they are never dropped
+    /// silently.
+    pub pis: Vec<Vec<u8>>,
     pub doctype: bool,
     /// The DOCTYPE carried an internal subset `[...]` (entity declarations).
     pub internal_subset: bool,
@@ -132,6 +140,16 @@ pub fn parse(data: &[u8], max_depth: usize) -> XmlResult {
     let mut r = XmlResult::default();
     let n = data.len();
     let mut i = 0;
+    // A UTF-8 BOM is legal before the declaration/root and is skipped;
+    // a UTF-16 BOM means the backend transcodes a body inspected here
+    // as raw bytes -- an error, never a silent pass.
+    if data.starts_with(b"\xef\xbb\xbf") {
+        i = 3;
+    } else if data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff") {
+        r.error = Some("XML: UTF-16 byte order mark".into());
+        return r;
+    }
+    let decl_start = i;
     let mut stack: Vec<Vec<u8>> = Vec::new();
     let mut seen_root = false;
     let mut entities: std::collections::HashMap<Vec<u8>, Vec<u8>> = std::collections::HashMap::new();
@@ -182,7 +200,24 @@ pub fn parse(data: &[u8], max_depth: usize) -> XmlResult {
         let rest = &data[i..];
         if rest.starts_with(b"<!--") {
             match find(data, b"-->", i + 4) {
-                Some(e) => i = e + 3,
+                Some(e) => {
+                    let content = &data[i + 4..e];
+                    // `--` inside a comment (or a trailing `-`) is not
+                    // well-formed XML: lenient backends and strict ones
+                    // disagree about where the comment ends, which is
+                    // exactly how markup gets hidden from one of them.
+                    if content.windows(2).any(|w| w == b"--") || content.ends_with(b"-") {
+                        set_error(&mut r, "XML: malformed comment");
+                    }
+                    let room = extract_cap.saturating_sub(extracted);
+                    let keep = content.len().min(room);
+                    if keep < content.len() {
+                        set_error(&mut r, "XML: entity expansion budget exceeded");
+                    }
+                    extracted += keep;
+                    r.comments.push(normalize_eol(&content[..keep]));
+                    i = e + 3;
+                }
                 None => {
                     set_error(&mut r, "XML: unterminated comment");
                     break;
@@ -275,10 +310,21 @@ pub fn parse(data: &[u8], max_depth: usize) -> XmlResult {
         if rest.starts_with(b"<?") {
             match find(data, b"?>", i + 2) {
                 Some(e) => {
-                    // <?xml encoding="utf-16"?>: the backend transcodes a
-                    // body the WAF inspected as raw bytes.
                     let pi = &data[i..e];
-                    if pi.starts_with(b"<?xml") {
+                    let content = &data[i + 2..e];
+                    let (target, after) = read_name(content, 0);
+                    let target_lc = target.to_ascii_lowercase();
+                    if target.is_empty() || (!content[after..].is_empty() && !content[after].is_ascii_whitespace()) {
+                        set_error(&mut r, "XML: malformed processing instruction");
+                    } else if target == b"xml" {
+                        // The XML declaration: only at the very start,
+                        // with a version. Anywhere else a strict backend
+                        // rejects what a lenient one might honour.
+                        if i != decl_start || !content[after..].windows(7).any(|w| w.eq_ignore_ascii_case(b"version")) {
+                            set_error(&mut r, "XML: misplaced or malformed XML declaration");
+                        }
+                        // <?xml encoding="utf-16"?>: the backend
+                        // transcodes a body the WAF inspected as raw bytes.
                         if let Some(p) = pi.windows(8).position(|w| w.eq_ignore_ascii_case(b"encoding")) {
                             let v = &pi[p + 8..];
                             let v: Vec<u8> = v
@@ -292,6 +338,22 @@ pub fn parse(data: &[u8], max_depth: usize) -> XmlResult {
                                 set_error(&mut r, "XML: dangerous declared encoding");
                             }
                         }
+                    } else if target_lc.starts_with(b"xml")
+                        && target_lc != b"xml-stylesheet"
+                        && target_lc != b"xml-model"
+                    {
+                        // PI targets beginning with "xml" are reserved
+                        // (<?XML ...?> is not a declaration a backend
+                        // may quietly treat as one).
+                        set_error(&mut r, "XML: reserved processing instruction target");
+                    } else {
+                        let room = extract_cap.saturating_sub(extracted);
+                        let keep = content.len().min(room);
+                        if keep < content.len() {
+                            set_error(&mut r, "XML: entity expansion budget exceeded");
+                        }
+                        extracted += keep;
+                        r.pis.push(normalize_eol(&content[..keep]));
                     }
                     i = e + 2;
                 }

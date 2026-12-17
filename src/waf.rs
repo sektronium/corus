@@ -186,6 +186,11 @@ pub struct WafInner {
     /// Whether any rule reads FULL_REQUEST / FULL_REQUEST_LENGTH
     /// (only then is the raw request materialized).
     pub uses_full_request: bool,
+    /// Per transformation chain: one automaton over the prefilter literals
+    /// of every static @rx (and short @pm) read through that chain
+    /// (`Rule::pf_slot` is the rule's set). `None` when fewer than two
+    /// rules share the chain.
+    pub pf_sets: Vec<Option<Arc<crate::ahocorasick::MultiSet>>>,
 }
 
 /// Does this rule link read variable `kind` anywhere (target, msg/logdata
@@ -242,6 +247,17 @@ impl Waf {
         self.inner.rule_count
     }
 
+    /// Shared literal scans: (automata, prefilter sets covered, heap bytes).
+    #[doc(hidden)]
+    pub fn shared_scan_stats(&self) -> (usize, usize, usize) {
+        let sets = self.inner.pf_sets.iter().flatten();
+        (
+            sets.clone().count(),
+            sets.clone().map(|s| s.nsets()).sum(),
+            sets.map(|s| s.heap_bytes()).sum(),
+        )
+    }
+
     pub fn config(&self) -> &Config {
         &self.inner.config
     }
@@ -288,6 +304,7 @@ impl Waf {
                 request_body_late: i.request_body_late,
                 response_body_late: i.response_body_late,
                 uses_full_request: i.uses_full_request,
+                pf_sets: i.pf_sets.clone(),
             }),
         }
     }
@@ -387,7 +404,7 @@ impl WafBuilder {
     }
 
     pub fn build(self) -> Result<Waf, Error> {
-        let (config, phases, chains) = self.parser.finish()?;
+        let (config, mut phases, chains) = self.parser.finish()?;
         crate::regex::set_dfa_memory_limit(config.dfa_memory_limit);
         crate::regex::set_backtrack_memory_limit(config.backtrack_memory_limit);
         let audit = match (&config.audit_log, config.audit_engine) {
@@ -419,6 +436,42 @@ impl WafBuilder {
             }
         }
         let chain_shared = uses.iter().map(|&u| u > 1).collect();
+        // Shared literal scans: group the prefilter literal sets of static
+        // @rx operators (and the phrases of short @pm) by transformation
+        // chain. Rules that read the same value through the same chain
+        // then share one scan per value instead of one per rule.
+        // Multimatch rules evaluate intermediate values and keep their
+        // own scan.
+        let mut groups: Vec<Vec<Vec<Vec<u8>>>> = vec![Vec::new(); chains.len()];
+        for r in phases.iter_mut().flatten() {
+            let Some(r) = Arc::get_mut(r) else { continue };
+            if r.marker.is_some() {
+                continue;
+            }
+            let mut link: Option<&mut Rule> = Some(r);
+            while let Some(l) = link {
+                let lits = match &l.op.kind {
+                    OpKind::Rx(re) if !l.multimatch => re.prefilter_literals().map(|x| x.to_vec()),
+                    // @pm with a short phrase list: "any phrase occurs" is
+                    // the verdict itself; a hit still runs the operator for
+                    // the phrase. Large @pmFromFile lists keep their own
+                    // automaton: merging them costs more memory and load
+                    // time than the scans they would share.
+                    OpKind::Pm(ac) if !l.multimatch && ac.patterns().len() <= 64 => Some(ac.patterns().to_vec()),
+                    _ => None,
+                };
+                if let Some(lits) = lits {
+                    let g = &mut groups[l.chain_id as usize];
+                    l.pf_slot = Some(g.len() as u32);
+                    g.push(lits);
+                }
+                link = l.chain.as_deref_mut();
+            }
+        }
+        let pf_sets = groups
+            .iter()
+            .map(|g| (g.len() >= 2).then(|| Arc::new(crate::ahocorasick::MultiSet::new(g))))
+            .collect();
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -468,6 +521,7 @@ impl WafBuilder {
                 request_body_late,
                 response_body_late,
                 uses_full_request,
+                pf_sets,
             }),
         })
     }

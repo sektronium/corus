@@ -132,6 +132,47 @@ fn expect_value(name: &str, v: &str, want: &str) -> Result<(), String> {
     }
 }
 
+/// Validates an accepted-for-compatibility no-op directive. These used
+/// to swallow any arity and any value (`SecDataDir` with no argument,
+/// `SecPcreMatchLimit abc`, stray extra tokens), so a typo loaded in
+/// silence. Exactly one argument, with the value shape the directive
+/// actually takes; values that would change behaviour CORUS does not
+/// implement (status engine on, a cookie separator other than `;`) are
+/// load errors, matching the divergent-value policy elsewhere.
+fn validate_noop(name: &str, lname: &str, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err(format!("{name}: expected exactly one argument, got {}", args.len()));
+    }
+    let v = args[0].trim();
+    if v.is_empty() {
+        return Err(format!("{name}: empty argument"));
+    }
+    match lname {
+        "secpcrematchlimit" | "secpcrematchlimitrecursion" | "secrequestbodyinmemorylimit" => {
+            size(v).map_err(|_| format!("{name}: invalid numeric value {v}"))?;
+        }
+        "secuploadfilemode" | "secauditlogdirmode" | "secauditlogfilemode" => {
+            let ok =
+                v.bytes().all(|b| (b'0'..=b'7').contains(&b)) && u32::from_str_radix(v, 8).is_ok_and(|m| m <= 0o7777);
+            if !ok {
+                return Err(format!("{name}: invalid octal mode {v}"));
+            }
+        }
+        "secstatusengine" => {
+            if on_off(v)? {
+                return Err(format!(
+                    "{name} On is not supported (CORUS refuses to silently diverge)"
+                ));
+            }
+        }
+        "seccookiev0separator" if v != ";" => {
+            return Err(format!("{name} {v} is not supported (only ';', the CORUS behaviour)"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn limit_action(v: &str) -> Result<LimitAction, String> {
     match v.to_ascii_lowercase().as_str() {
         "reject" => Ok(LimitAction::Reject),
@@ -389,6 +430,11 @@ impl Parser {
             }
             "secmarker" => {
                 let m = arg(0)?.to_string();
+                if !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()) {
+                    // A numeric marker is ambiguous with a rule-id
+                    // skipAfter target.
+                    return Err(format!("SecMarker {m}: marker names must not be numeric"));
+                }
                 if self.rules.iter().any(|r| r.marker.as_deref() == Some(m.as_str())) {
                     return Err(format!("duplicate SecMarker {m}"));
                 }
@@ -403,6 +449,7 @@ impl Parser {
                     op: Operator::unconditional(),
                     transforms: Vec::new(),
                     chain_id: 0,
+                    pf_slot: None,
                     disruptive: None,
                     status: None,
                     flow: None,
@@ -423,6 +470,9 @@ impl Parser {
                 let phase = p.phase.unwrap_or(2) as usize;
                 if p.disruptive.is_none() {
                     return Err("SecDefaultAction must specify a disruptive action".into());
+                }
+                if phase == 5 && !matches!(p.disruptive, Some(Disruptive::Pass)) {
+                    return Err("SecDefaultAction phase:5 must be pass (logging cannot interrupt)".into());
                 }
                 if p.id.is_some()
                     || p.chain
@@ -457,8 +507,33 @@ impl Parser {
             "secresponsebodylimit" => c.response_body_limit = size(arg(0)?)?,
             "secresponsebodylimitaction" => c.response_body_limit_action = limit_action(arg(0)?)?,
             "secresponsebodymimetype" => {
+                if args.is_empty() {
+                    return Err("SecResponseBodyMimeType: missing argument".into());
+                }
                 for a in args {
-                    c.response_body_mime_types.push(a.to_ascii_lowercase());
+                    // A malformed type (`textplain`, `text/`) could
+                    // never match a response and silently left that
+                    // body uninspected. `type/*` and `*/*` are real
+                    // wildcards and are honoured at inspection time.
+                    let v = a.to_ascii_lowercase();
+                    let valid = match v.split_once('/') {
+                        Some((t, s)) => {
+                            !t.is_empty()
+                                && !s.is_empty()
+                                && !s.contains('/')
+                                && [t, s].iter().all(|part| {
+                                    *part == "*"
+                                        || part.bytes().all(|b| {
+                                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+' | b'_' | b'!')
+                                        })
+                                })
+                        }
+                        None => false,
+                    };
+                    if !valid {
+                        return Err(format!("SecResponseBodyMimeType: invalid media type {a}"));
+                    }
+                    c.response_body_mime_types.push(v);
                 }
             }
             "secresponsebodymimetypesclear" => c.response_body_mime_types.clear(),
@@ -710,7 +785,7 @@ impl Parser {
             "secgeolookupdb" | "secgsblookupdb" | "secunicodemapfile" | "secunicodecodepage" | "secchrootdir" => {
                 return Err(format!("{name} is not supported (CORUS refuses to silently diverge)"));
             }
-            n if NOOP_DIRECTIVES.contains(&n) => {}
+            n if NOOP_DIRECTIVES.contains(&n) => validate_noop(name, n, args)?,
             _ => return Err(format!("unknown directive {name}")),
         }
         let _ = (file, lineno);
@@ -741,6 +816,11 @@ impl Parser {
         } else {
             p.phase.unwrap_or(2)
         };
+        if phase == 5 && matches!(p.disruptive, Some(ref d) if !matches!(d, Disruptive::Pass)) {
+            // Phase 5 is logging: the response is already gone, so a
+            // deny/allow/redirect there silently does nothing.
+            return Err("disruptive actions other than pass are not allowed in phase 5 (logging)".into());
+        }
         let id = if child {
             0
         } else {
@@ -793,6 +873,7 @@ impl Parser {
             op,
             transforms,
             chain_id,
+            pf_slot: None,
             disruptive: p.disruptive,
             status: p.status.or(defaults.status),
             flow: p.flow,
@@ -835,24 +916,23 @@ impl Parser {
         }
         // skipAfter to a marker/id that does not exist used to skip the
         // rest of the phase in silence. Validate once all rules are known
-        // (the marker may be defined after the rule, as in CRS).
+        // (the marker may be defined after the rule, as in CRS). The
+        // target must also lie *after* the rule: skipAfter to itself, to
+        // an earlier rule id, or to a marker defined before the rule can
+        // never be reached again, so it silently swallows every later
+        // rule in the phase -- including the deny it was meant to skip to.
         {
-            let markers: HashSet<&str> = self.rules.iter().filter_map(|r| r.marker.as_deref()).collect();
-            // A rule-id target only stops the skip in its own phase
-            // (markers are copied into every phase).
-            let ids: HashSet<(u8, String)> = self
-                .rules
-                .iter()
-                .filter(|r| r.marker.is_none())
-                .map(|r| (r.phase, r.meta.id.to_string()))
-                .collect();
-            for r in &self.rules {
+            for (idx, r) in self.rules.iter().enumerate() {
                 if let Some(Flow::SkipAfter(m)) = &r.flow {
-                    if !markers.contains(m.as_str()) && !ids.contains(&(r.phase, m.clone())) {
+                    let forward = self.rules[idx + 1..].iter().any(|t| {
+                        t.marker.as_deref() == Some(m.as_str())
+                            || (t.marker.is_none() && t.phase == r.phase && t.meta.id.to_string() == *m)
+                    });
+                    if !forward {
                         return Err(Error {
                             file: r.meta.file.clone(),
                             line: r.meta.line,
-                            msg: format!("skipAfter:{m} has no matching SecMarker or rule id"),
+                            msg: format!("skipAfter:{m} has no matching SecMarker or rule id after this rule"),
                         });
                     }
                 }

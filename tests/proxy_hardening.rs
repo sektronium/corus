@@ -764,7 +764,9 @@ fn fix_version_authority_encoding_expect_validation() {
     for req in [
         &b"GET / HTTP/1.0\r\nHost: a\r\n\r\n"[..],
         b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",
-        b"CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n",
+        // Well-formed CONNECT is refused 405 by default (allow_connect
+        // opt-in; see tests/fix_integration.rs) — spec change, the
+        // malformed CONNECT cases above still 400 before that check.
         b"POST / HTTP/1.1\r\nHost: a\r\nContent-Encoding: identity\r\nContent-Length: 1\r\n\r\nx",
         b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 1\r\n\r\nx",
     ] {

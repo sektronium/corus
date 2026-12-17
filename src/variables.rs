@@ -309,10 +309,15 @@ impl Target {
                     return Err(format!("variable {name} has an empty selector"));
                 }
                 Some(x) if kind == VarKind::Xml => {
-                    // Only /* and //@* are implemented; any other XPath
-                    // used to load and silently never match.
-                    if x != "/*" && x != "//@*" {
-                        return Err(format!("XML selector {x} is not supported (only XML:/* and XML://@*)"));
+                    // Only these XPath forms are implemented; any other
+                    // XPath used to load and silently never match.
+                    // Comment / processing-instruction content lives
+                    // under its own selector, never inside /*.
+                    if !matches!(x, "/*" | "//@*" | "//comment()" | "//processing-instruction()") {
+                        return Err(format!(
+                            "XML selector {x} is not supported (only XML:/*, XML://@*, \
+                             XML://comment() and XML://processing-instruction())"
+                        ));
                     }
                     Some(Selector::KeyCi(x.as_bytes().to_ascii_lowercase()))
                 }
@@ -321,7 +326,14 @@ impl Target {
             };
             if neg {
                 match sel {
-                    Some(s) => t.exclusions.push((kind, s)),
+                    Some(s) => {
+                        if !kind.is_collection() {
+                            // !REQUEST_METHOD:x could never exclude
+                            // anything: a silent no-op exclusion.
+                            return Err(format!("exclusion !{name}:... is invalid: {name} is not a collection"));
+                        }
+                        t.exclusions.push((kind, s))
+                    }
                     None => return Err(format!("exclusion !{name} needs a key")),
                 }
             } else {

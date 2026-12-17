@@ -16,52 +16,53 @@
 /// content say otherwise: they fall through to attribute checks (plus
 /// style content) in `scan`, and inner markup keeps being scanned, so
 /// a nested script, handler or script-URL inside them is still caught.
+// Sorted for binary search (as are URL_ATTRS and HANDLERS below).
 const BAD_TAGS: &[&[u8]] = &[
-    b"script",
-    b"iframe",
+    b"animate",
+    b"annotation-xml",
+    b"applet",
+    b"comment",
+    b"embed",
+    b"foreignobject",
     b"frame",
     b"frameset",
-    b"object",
-    b"embed",
-    b"applet",
-    b"isindex",
+    b"handler",
+    b"iframe",
     b"import",
+    b"isindex",
+    b"listener",
+    b"malignmark",
+    b"mglyph",
+    b"mtext",
+    b"object",
+    b"portal",
+    b"script",
+    b"set",
+    b"vmlframe",
     b"xml",
     b"xss",
-    b"vmlframe",
-    b"handler",
-    b"listener",
-    b"portal",
-    b"set",
-    b"animate",
-    b"foreignobject",
-    b"comment",
-    b"mtext",
-    b"annotation-xml",
-    b"mglyph",
-    b"malignmark",
 ];
 
 const URL_ATTRS: &[&[u8]] = &[
-    b"href",
-    b"src",
     b"action",
-    b"formaction",
-    b"data",
     b"background",
-    b"lowsrc",
-    b"dynsrc",
-    b"poster",
-    b"xlink:href",
-    b"codebase",
+    b"by",
     b"cite",
+    b"classid",
+    b"code",
+    b"codebase",
+    b"data",
+    b"dynsrc",
+    b"formaction",
+    b"from",
+    b"href",
+    b"lowsrc",
+    b"poster",
+    b"src",
     b"srcdoc",
     b"to",
     b"values",
-    b"from",
-    b"by",
-    b"code",
-    b"classid",
+    b"xlink:href",
 ];
 
 /// Event-handler attributes browsers actually fire. An unknown `on*`
@@ -250,6 +251,149 @@ fn has_trigger(input: &[u8]) -> bool {
         .any(|&b| matches!(b, b'<' | b'=' | b':' | b'&'))
 }
 
+/// Exact SWAR zero-byte mask: high bit set in each byte lane of `x`
+/// that is zero (no false positives, unlike the subtract-ones form).
+#[inline]
+fn zero_mask(x: u64) -> u64 {
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !((x & LOW7).wrapping_add(LOW7) | x) & 0x8080_8080_8080_8080
+}
+
+/// First index of byte `b` in `s`, SWAR-scanned. The scalar
+/// `iter().position(..)` loops this replaces ran at multiple ns/byte
+/// over long attribute values, comments and style bodies.
+fn find_byte(s: &[u8], b: u8) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let pat = ONES.wrapping_mul(b as u64);
+    let mut i = 0usize;
+    while i + 8 <= s.len() {
+        let Ok(arr) = <[u8; 8]>::try_from(&s[i..i + 8]) else {
+            break;
+        };
+        let mask = zero_mask(u64::from_le_bytes(arr) ^ pat);
+        if mask != 0 {
+            return Some(i + (mask.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    s[i..].iter().position(|&c| c == b).map(|p| i + p)
+}
+
+/// First occurrence of the two-byte pair `a, b` in `s`.
+fn find_pair(s: &[u8], a: u8, b: u8) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(p) = find_byte(&s[from..], a) {
+        let p = from + p;
+        if s.get(p + 1) == Some(&b) {
+            return Some(p);
+        }
+        from = p + 1;
+    }
+    None
+}
+
+/// Whether `s` contains a space-class byte (`is_space`), SWAR-scanned:
+/// the scalar `any(is_space)` in `try_detect` scanned the whole input
+/// at scalar speed on every call that reached it.
+fn has_space(s: &[u8]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let mut i = 0usize;
+    while i + 8 <= s.len() {
+        let Ok(arr) = <[u8; 8]>::try_from(&s[i..i + 8]) else {
+            break;
+        };
+        let x = u64::from_le_bytes(arr);
+        let mut mask = 0u64;
+        for b in [b' ', b'\t', b'\n', b'\r', 0x0c, 0x0b, 0] {
+            mask |= zero_mask(x ^ ONES.wrapping_mul(b as u64));
+        }
+        if mask != 0 {
+            return true;
+        }
+        i += 8;
+    }
+    s[i..].iter().any(|&b| is_space(b))
+}
+
+/// First index of a space-class byte or `>` (unquoted attribute
+/// value terminators), SWAR-scanned.
+fn find_space_or_gt(s: &[u8]) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let mut i = 0usize;
+    while i + 8 <= s.len() {
+        let Ok(arr) = <[u8; 8]>::try_from(&s[i..i + 8]) else {
+            break;
+        };
+        let x = u64::from_le_bytes(arr);
+        let mut mask = 0u64;
+        for b in [b' ', b'\t', b'\n', b'\r', 0x0c, 0x0b, 0, b'>'] {
+            mask |= zero_mask(x ^ ONES.wrapping_mul(b as u64));
+        }
+        if mask != 0 {
+            return Some(i + (mask.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    s[i..].iter().position(|&b| is_space(b) || b == b'>').map(|p| i + p)
+}
+
+/// First case-insensitive occurrence of `p` in `s`, where `p` starts
+/// with a non-alphabetic byte (`<script`, `</style`): jump between
+/// occurrences of that byte instead of comparing a window at every
+/// offset, which was the scalar hot spot on comment/style bodies.
+fn find_ci(s: &[u8], p: &[u8]) -> Option<usize> {
+    debug_assert!(!p.is_empty() && !p[0].is_ascii_alphabetic());
+    let mut from = 0usize;
+    while from + p.len() <= s.len() {
+        let i = from + find_byte(&s[from..], p[0])?;
+        if s[i..].len() >= p.len() && s[i..i + p.len()].eq_ignore_ascii_case(p) {
+            return Some(i);
+        }
+        from = i + 1;
+    }
+    None
+}
+
+fn contains_ci(s: &[u8], p: &[u8]) -> bool {
+    find_ci(s, p).is_some()
+}
+
+/// Membership in a sorted byte-string table, with an inline
+/// lexicographic compare. `slice::binary_search` on `&[u8]` lowers
+/// each comparison to a `memcmp` call, which measured several times
+/// slower than the linear scans it replaced on tag/attribute names;
+/// names here are a few bytes, so an inlined loop wins.
+#[inline]
+fn table_contains(table: &[&[u8]], name: &[u8]) -> bool {
+    // Small tables: linear scan with inline equality (length check
+    // rejects most entries) beats binary search overhead; the large
+    // handler table keeps the binary search.
+    if table.len() <= 32 {
+        return table.iter().any(|probe| {
+            probe.len() == name.len() && {
+                let mut i = 0;
+                while i < name.len() && probe[i] == name[i] {
+                    i += 1;
+                }
+                i == name.len()
+            }
+        });
+    }
+    table
+        .binary_search_by(|probe| {
+            let n = probe.len().min(name.len());
+            let mut i = 0;
+            while i < n {
+                match probe[i].cmp(&name[i]) {
+                    std::cmp::Ordering::Equal => i += 1,
+                    other => return other,
+                }
+            }
+            probe.len().cmp(&name.len())
+        })
+        .is_ok()
+}
+
 /// Lowercased copy only when an uppercase byte is actually present
 /// (the common case in attribute/tag names is already lowercase, and
 /// `to_ascii_lowercase` on a slice always allocates).
@@ -270,26 +414,52 @@ fn lower_cow(s: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// With `slashify`, backslashes read as slashes (browsers treat `\` as
 /// `/` in special-scheme URLs, so `\\evil.example` is protocol-relative).
 fn url_prefix(v: &[u8], slashify: bool) -> ([u8; 32], usize) {
+    fn collect(bytes: &[u8], slashify: bool, prefix: &mut [u8; 32], n: &mut usize) {
+        for &b in bytes {
+            if b < 0x20 {
+                continue;
+            }
+            if *n == 0 && b == b' ' {
+                continue; // leading spaces, skipped by position not by shifting
+            }
+            if *n == prefix.len() {
+                break;
+            }
+            prefix[*n] = if slashify && b == b'\\' {
+                b'/'
+            } else {
+                b.to_ascii_lowercase()
+            };
+            *n += 1;
+        }
+    }
+    // Entity decoding is the identity up to the first `&`, so when the
+    // 32 prefix bytes are already collected before it (the usual long
+    // URL), decoding -- and allocating a copy of -- the whole value
+    // cannot change the prefix and is skipped. Only a value whose
+    // scheme region actually contains an entity pays for the decode.
+    // The scan stops at 32 collected bytes, so a long value costs
+    // only its scheme region, not its length.
+    let mut prefix = [0u8; 32];
+    let mut n = 0;
+    let mut amp = false;
+    for &b in v {
+        if b == b'&' {
+            amp = true;
+            break;
+        }
+        collect(&[b], slashify, &mut prefix, &mut n);
+        if n == prefix.len() {
+            return (prefix, n);
+        }
+    }
+    if !amp {
+        return (prefix, n);
+    }
     let dec = crate::transforms::Transform::HtmlEntityDecode.apply(v);
     let mut prefix = [0u8; 32];
     let mut n = 0;
-    for &b in dec.iter() {
-        if b < 0x20 {
-            continue;
-        }
-        if n == 0 && b == b' ' {
-            continue; // leading spaces, skipped by position not by shifting
-        }
-        if n == prefix.len() {
-            break;
-        }
-        prefix[n] = if slashify && b == b'\\' {
-            b'/'
-        } else {
-            b.to_ascii_lowercase()
-        };
-        n += 1;
-    }
+    collect(&dec, slashify, &mut prefix, &mut n);
     (prefix, n)
 }
 
@@ -327,6 +497,28 @@ fn data_css_url(v: &[u8]) -> bool {
 /// lowercased, comments removed (`expr/*XSS*/ession(...)` reads as
 /// `expression(...)`) and whitespace squeezed out.
 fn squeezed_css(v: &[u8]) -> Vec<u8> {
+    // Fast path: with no CSS escape and no entity, both decodes are
+    // the identity, so lowercasing, comment stripping and whitespace
+    // squeezing fuse into one pass with one allocation (the general
+    // path below allocated three times and scanned four).
+    if !v.contains(&b'\\') && !v.contains(&b'&') {
+        let mut out = Vec::with_capacity(v.len());
+        let mut i = 0;
+        while i < v.len() {
+            if v[i..].starts_with(b"/*") {
+                match find_pair(&v[i + 2..], b'*', b'/') {
+                    Some(p) => i += 2 + p + 2,
+                    None => break,
+                }
+            } else {
+                if !is_space(v[i]) {
+                    out.push(v[i].to_ascii_lowercase());
+                }
+                i += 1;
+            }
+        }
+        return out;
+    }
     let d = crate::transforms::Transform::CssDecode.apply(v);
     let d = crate::transforms::Transform::HtmlEntityDecode
         .apply(&d)
@@ -335,7 +527,7 @@ fn squeezed_css(v: &[u8]) -> Vec<u8> {
     let mut i = 0;
     while i < d.len() {
         if d[i..].starts_with(b"/*") {
-            match d[i + 2..].windows(2).position(|w| w == b"*/") {
+            match find_pair(&d[i + 2..], b'*', b'/') {
                 Some(p) => i += 2 + p + 2,
                 None => break,
             }
@@ -348,7 +540,24 @@ fn squeezed_css(v: &[u8]) -> Vec<u8> {
 }
 
 fn css_has(squeezed: &[u8], p: &[u8]) -> bool {
-    squeezed.windows(p.len()).any(|w| w == p)
+    // Search by first byte (SWAR) instead of comparing a window at
+    // every offset; the patterns searched for are 9+ bytes, so most
+    // offsets are rejected by the first byte alone.
+    if p.is_empty() || p.len() > squeezed.len() {
+        return p.is_empty();
+    }
+    let mut from = 0usize;
+    while from + p.len() <= squeezed.len() {
+        let Some(i) = find_byte(&squeezed[from..], p[0]) else {
+            return false;
+        };
+        let i = from + i;
+        if squeezed[i..].starts_with(p) {
+            return true;
+        }
+        from = i + 1;
+    }
+    false
 }
 
 fn dangerous_style(v: &[u8]) -> bool {
@@ -376,8 +585,18 @@ fn dangerous_style_content(v: &[u8]) -> bool {
     {
         return true;
     }
+    // Jump between `url(` occurrences by first byte instead of
+    // stepping one byte at a time; a non-dangerous `url(` resumes
+    // the search after it, exactly as the stepping loop did.
     let mut i = 0;
     while i + 4 <= squeezed.len() {
+        let Some(p) = find_byte(&squeezed[i..], b'u') else {
+            break;
+        };
+        i += p;
+        if i + 4 > squeezed.len() {
+            break;
+        }
         if &squeezed[i..i + 4] == b"url(" {
             let rest = &squeezed[i + 4..];
             let rest = rest
@@ -434,7 +653,7 @@ fn check_tag_attr(
         }
         b"link" if name == b"rel" => {
             let dec = crate::transforms::Transform::HtmlEntityDecode.apply(value);
-            let lower = dec.to_ascii_lowercase();
+            let lower = lower_cow(&dec);
             for tok in lower.split(|b| is_space(*b)) {
                 if tok == b"import" {
                     return Some("link-import");
@@ -491,7 +710,7 @@ fn scan_attrs(s: &[u8], mut i: usize, tag: &[u8]) -> Result<Option<&'static str>
             if i < n && (s[i] == b'"' || s[i] == b'\'' || s[i] == b'`') {
                 let q = s[i];
                 let vs = i + 1;
-                let ve = s[vs..].iter().position(|&b| b == q).map_or(n, |p| vs + p);
+                let ve = find_byte(&s[vs..], q).map_or(n, |p| vs + p);
                 value = &s[vs..ve];
                 i = (ve + 1).min(n);
             } else {
@@ -527,17 +746,17 @@ fn scan_attrs(s: &[u8], mut i: usize, tag: &[u8]) -> Result<Option<&'static str>
 
 fn check_attr(name: &[u8], value: &[u8]) -> Option<&'static str> {
     // Every handler name starts with "on" and every URL attribute is
-    // at most 10 bytes: gating the linear table scans on those facts
-    // keeps ordinary attributes (`class`, `id`, prose words reached
-    // through the quoted/unquoted contexts) out of ~160 comparisons.
-    // The gates are exact: no table entry is excluded by them.
-    if name.starts_with(b"on") && HANDLERS.contains(&name) {
+    // at most 10 bytes: gating the (sorted-table) binary searches on
+    // those facts keeps ordinary attributes (`class`, `id`, prose
+    // words reached through the quoted/unquoted contexts) out of them
+    // entirely. The gates are exact: no table entry is excluded.
+    if name.len() >= 2 && name[0] == b'o' && name[1] == b'n' && table_contains(HANDLERS, name) {
         return Some("event-handler");
     }
     if name == b"style" && dangerous_style(value) {
         return Some("css-expression");
     }
-    if ((name.len() <= 10 && URL_ATTRS.contains(&name)) || name.ends_with(b":href")) && dangerous_url(value) {
+    if ((name.len() <= 10 && table_contains(URL_ATTRS, name)) || name.ends_with(b":href")) && dangerous_url(value) {
         return Some("script-url");
     }
     None
@@ -554,9 +773,9 @@ fn scan(s: &[u8], ctx: Ctx) -> Result<Option<&'static str>, crate::budget::Timeo
             // first check the value itself (e.g. href="<input>"), then the rest
             // is parsed as more attributes of the same tag.
             let end = match ctx {
-                Ctx::Dq => s.iter().position(|&b| b == b'"'),
-                Ctx::Sq => s.iter().position(|&b| b == b'\''),
-                _ => s.iter().position(|&b| is_space(b) || b == b'>'),
+                Ctx::Dq => find_byte(s, b'"'),
+                Ctx::Sq => find_byte(s, b'\''),
+                _ => find_space_or_gt(s),
             };
             let Some(end) = end else { return Ok(None) };
             if let Some(r) = scan_attrs(s, end + 1, b"")? {
@@ -586,7 +805,7 @@ fn scan(s: &[u8], ctx: Ctx) -> Result<Option<&'static str>, crate::budget::Timeo
     let mut style_clean: Option<(usize, usize)> = None;
     while i < n {
         ticker.tick()?;
-        let lt = match s[i..].iter().position(|&b| b == b'<') {
+        let lt = match find_byte(&s[i..], b'<') {
             Some(p) => i + p,
             None => break,
         };
@@ -600,7 +819,7 @@ fn scan(s: &[u8], ctx: Ctx) -> Result<Option<&'static str>, crate::budget::Timeo
             let body_start = i + 3;
             let rest = &s[body_start..];
             let cond = rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"[if");
-            let script = !comment_checked && rest.windows(7).any(|w| w.eq_ignore_ascii_case(b"<script"));
+            let script = !comment_checked && contains_ci(rest, b"<script");
             comment_checked = true;
             if cond || script {
                 return Ok(Some("html-comment-trick"));
@@ -643,7 +862,7 @@ fn scan(s: &[u8], ctx: Ctx) -> Result<Option<&'static str>, crate::budget::Timeo
         let base = tag.rsplit(|&b| b == b':').next().unwrap_or(&tag);
         // Length gate is exact for the current table: the longest
         // entry is "annotation-xml" (14 bytes).
-        if base.len() <= 14 && BAD_TAGS.contains(&base) {
+        if base.len() <= 14 && table_contains(BAD_TAGS, base) {
             return Ok(Some("dangerous-tag"));
         }
         if let Some(r) = scan_attrs(s, i, base)? {
@@ -656,10 +875,7 @@ fn scan(s: &[u8], ctx: Ctx) -> Result<Option<&'static str>, crate::budget::Timeo
                     if n - i > 8192 {
                         crate::budget::check()?;
                     }
-                    let end = s[i..]
-                        .windows(7)
-                        .position(|w| w.eq_ignore_ascii_case(b"</style"))
-                        .map_or(n, |p| i + p);
+                    let end = find_ci(&s[i..], b"</style").map_or(n, |p| i + p);
                     if end - i > 8192 {
                         crate::budget::check()?;
                     }
@@ -708,10 +924,15 @@ fn body_end(
     if s.len() - from > 8192 {
         crate::budget::check()?;
     }
-    let end = s[from..]
-        .windows(close.len())
-        .position(|w| w == close)
-        .map_or(s.len(), |p| from + p);
+    // `close` is ">" or "-->": jump by first byte, verify the rest.
+    let mut search = from;
+    let end = loop {
+        match find_byte(&s[search..], close[0]) {
+            Some(p) if s[search + p..].starts_with(close) => break search + p,
+            Some(p) => search += p + 1,
+            None => break s.len(),
+        }
+    };
     if end - from > 8192 {
         crate::budget::check()?;
     }
@@ -737,7 +958,7 @@ fn comment_trick(s: &[u8], start: usize, end: usize, free_until: &mut usize) -> 
         if end - scan_from > 8192 {
             crate::budget::check()?;
         }
-        if s[scan_from..end].contains(&b'`') {
+        if find_byte(&s[scan_from..end], b'`').is_some() {
             return Ok(true);
         }
         if end - scan_from > 8192 {
@@ -790,7 +1011,7 @@ pub fn try_detect(input: &[u8]) -> Result<Option<&'static str>, crate::budget::T
             return Ok(Some(r));
         }
     }
-    if input.iter().any(|&b| is_space(b)) {
+    if has_space(input) {
         if let Some(r) = scan(input, Ctx::Unquoted)? {
             return Ok(Some(r));
         }

@@ -26,6 +26,49 @@
 - **Zero `unwrap()` / `unreachable!()` in production `src/`:** eliminated all remaining production panic-prone calls across `multipart.rs`, `persist.rs`, `regex/backtrack.rs`, `transforms.rs`, and `xss.rs`.
 - **CLI proxy & eval hardening (`src/bin/corus.rs`):** exposed `--body-min-rate` (slow-POST mitigation) and `--forwarded-for` (edge header sanitization) in `corus proxy`; hardened `parse_raw` chunked decoder arithmetic with `saturating_add`.
 
+### Candidate-hunt fixes (2026-12-17)
+- Security: inconclusive evaluation is resolved before any `allow`
+  scope; bodies without/unknown Content-Type fall back to inspection
+  with an anomaly instead of blinding ARGS; 26 more identity and 10
+  more override headers stripped at the edge; persistent-collection
+  eviction is segmented so floods cannot flush established counters;
+  `setvar` auto-initializes collections from natural identity;
+  expansive transform chains are capped before allocating;
+  `SecArgumentsLimit` is a true total enforced in phase 1; silent
+  SecLang residuals (duplicate singleton actions, unknown macros,
+  non-forward `skipAfter`, divergent no-op directives, phase-5
+  disruptive actions, ...) are load errors; XML comment/PI content is
+  inspectable and malformed forms are parse errors; CONNECT is
+  refused 405 by default (`allow_connect` / `--allow-connect` opt-in);
+  `t:cmdLine` folds fullwidth shell syntax.
+- Performance: capture extraction no longer restarts per position
+  (late-match alternation 1.207 s -> tens of microseconds; nested
+  counted repetition cliff removed); warm DFA states are shared
+  across workers; dynamic-regex cache is bounded by entries and
+  bytes; SWAR scans for `@contains`, Aho-Corasick root skipping, and
+  detector hot paths (differential-verified, 80,000 cases, 0
+  mismatches); proxy dispatch/per-IP/audit lock scope reduced.
+- Tests: five new regression/differential suites
+  (`tests/fix_*.rs`); suite **295/295** (+3 ignored benches),
+  clippy/fmt clean, MSRV 1.80 check clean, CRS harness unchanged at
+  5,261/5,265 raw.
+
+### Consolidation (2026-12-17)
+- Regex capture spans: the compact capture program no longer emits a
+  counted repetition inside an unbounded loop, where re-entry through
+  the loop back edge reported a longer leftmost-first span than the
+  reference semantics (12 minimized differential cases, now pinned in
+  `tests/regex_go_parity.rs`); the is-match program keeps the fast
+  counted form everywhere.
+- Shared literal scans: static @rx prefilter literals (and short @pm
+  phrase lists) are grouped by transformation chain into one
+  Aho-Corasick automaton, so a large value is scanned once per chain
+  instead of once per rule; verdicts are differential-tested against
+  per-rule evaluation (`tests/shared_scan.rs`).
+- CLI proxy fails closed on client identity headers by default (edge
+  mode, matching the library default); passing them through is the
+  explicit `--trusted-chain` opt-in.
+
 ### Tests & Documentation
 - Added `tests/wave1_regressions.rs` and `tests/wave2_regressions.rs` (**241/241** tests passing under `cargo test --release --locked`).
 - Updated `README.md` and `LIMITATIONS.md` with public MSRV 1.80 CI verification status and measured A/B denominators.

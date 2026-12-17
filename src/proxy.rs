@@ -42,12 +42,12 @@
 //!
 //! One request per connection (no keep-alive): no pipelining, no desync.
 use crate::{Interruption, ReloadableWaf, Transaction, Waf};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -93,9 +93,18 @@ pub struct ProxyConfig {
     /// Refuse request bodies with a non-identity Content-Encoding (415).
     pub reject_encoded_bodies: bool,
     /// CORUS is the edge: replace X-Forwarded-For / X-Real-IP with the peer
-    /// address seen by the proxy and drop client-supplied Forwarded and
-    /// X-Forwarded-* (all spoofable). Off = trusted chain, pass through.
+    /// address seen by the proxy and drop every client-supplied identity
+    /// header (Forwarded, X-Forwarded-*, True-Client-IP, X-Remote-User,
+    /// X-Auth-Request-*, X-SSL-Client-*, Via, ...; all spoofable).
+    /// Off = trusted chain, identity headers pass through. Method/URL
+    /// override headers are stripped in both modes.
     pub forwarded_for: bool,
+    /// Forward CONNECT tunnels to the upstream. Off by default: a WAF
+    /// edge that forwards CONNECT is an open proxy to arbitrary
+    /// authority-form targets, and the tunnel bytes after a 2xx are
+    /// opaque to inspection. Opt in only when the upstream is a
+    /// forward proxy by design.
+    pub allow_connect: bool,
     /// Connections whose request head is still being read (outside the
     /// worker pool); beyond it, immediate 503. Slowloris heads live
     /// here, never in a worker.
@@ -126,6 +135,7 @@ impl Default for ProxyConfig {
             max_buffered: 1 << 30,
             reject_encoded_bodies: true,
             forwarded_for: true,
+            allow_connect: false,
             max_pending_heads: 8192,
             max_pending_head_bytes: 64 << 20,
         }
@@ -155,11 +165,37 @@ pub fn spawn(waf: Waf, cfg: ProxyConfig) -> io::Result<SocketAddr> {
     Ok(addr)
 }
 
+/// Per-IP connection counts, sharded so the acceptor and connection
+/// teardown do not serialize on one global lock.
+const PER_IP_SHARDS: usize = 16;
+
+fn per_ip_shard(ip: &IpAddr) -> usize {
+    // Cheap address mix; shard choice needs spread, not secrecy (the
+    // cap itself is enforced exactly inside the shard).
+    let mut x: u64 = match ip {
+        IpAddr::V4(a) => u32::from(*a) as u64,
+        IpAddr::V6(a) => {
+            let o = a.octets();
+            u64::from_le_bytes(o[..8].try_into().unwrap()) ^ u64::from_le_bytes(o[8..].try_into().unwrap())
+        }
+    };
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    (x as usize) % PER_IP_SHARDS
+}
+
 /// State shared by the acceptor and the workers.
 struct Shared {
-    per_ip: Mutex<HashMap<IpAddr, usize>>,
+    per_ip: [Mutex<HashMap<IpAddr, usize>>; PER_IP_SHARDS],
     buffered: AtomicUsize,
     cap: usize,
+}
+
+impl Shared {
+    fn per_ip(&self, ip: &IpAddr) -> &Mutex<HashMap<IpAddr, usize>> {
+        &self.per_ip[per_ip_shard(ip)]
+    }
 }
 
 /// Holds one of the client IP's connection slots until the connection ends.
@@ -170,7 +206,7 @@ struct IpSlot {
 
 impl Drop for IpSlot {
     fn drop(&mut self) {
-        let mut m = self.shared.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.shared.per_ip(&self.ip).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = m.get_mut(&self.ip) {
             *n -= 1;
             if *n == 0 {
@@ -220,6 +256,61 @@ struct Job {
     _slot: IpSlot,
 }
 
+/// Bounded MPMC job queue. The lock is held only to push/pop; waiting
+/// workers release it on the condvar, so dispatch never serializes
+/// behind one worker blocked in `recv` holding a mutex (the std mpsc
+/// receiver is not cloneable, which forced that shape before).
+struct JobQueue {
+    inner: Mutex<(VecDeque<Job>, bool, usize)>, // queue, closed, waiting workers
+    ready: Condvar,
+    cap: usize,
+}
+
+impl JobQueue {
+    fn new(cap: usize) -> JobQueue {
+        JobQueue {
+            inner: Mutex::new((VecDeque::new(), false, 0)),
+            ready: Condvar::new(),
+            cap,
+        }
+    }
+    /// `Err(job)` when full (or closed): caller answers 503, exactly
+    /// the old bounded-channel saturation behavior.
+    fn try_push(&self, job: Job) -> Result<(), Job> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // cap 0 was a rendezvous channel: a push succeeds only into a
+        // waiting worker's hands, never into an unbounded buffer.
+        if g.1 || (g.0.len() >= self.cap && !(self.cap == 0 && g.2 > g.0.len())) {
+            return Err(job);
+        }
+        g.0.push_back(job);
+        drop(g);
+        self.ready.notify_one();
+        Ok(())
+    }
+    /// Blocks until a job is available; `None` once closed and drained.
+    fn pop(&self) -> Option<Job> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = g.0.pop_front() {
+                return Some(job);
+            }
+            if g.1 {
+                return None;
+            }
+            g.2 += 1;
+            g = self.ready.wait(g).unwrap_or_else(|e| e.into_inner());
+            g.2 -= 1;
+        }
+    }
+    fn close(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        drop(g);
+        self.ready.notify_all();
+    }
+}
+
 /// A connection still sending its request head, owned by the reader
 /// thread. Workers only ever see complete heads.
 struct Pending {
@@ -235,14 +326,13 @@ struct Pending {
 
 fn run(listener: TcpListener, waf: Arc<ReloadableWaf>, cfg: Arc<ProxyConfig>) {
     let shared = Arc::new(Shared {
-        per_ip: Mutex::new(HashMap::new()),
+        per_ip: std::array::from_fn(|_| Mutex::new(HashMap::new())),
         buffered: AtomicUsize::new(0),
         cap: cfg.max_buffered,
     });
-    let (tx, rx) = sync_channel::<Job>(cfg.queue);
-    let rx = Arc::new(Mutex::new(rx));
+    let jobs = Arc::new(JobQueue::new(cfg.queue));
     for _ in 0..cfg.workers.max(1) {
-        let rx = rx.clone();
+        let jobs = jobs.clone();
         let waf = waf.clone();
         let cfg = cfg.clone();
         let shared = shared.clone();
@@ -250,8 +340,7 @@ fn run(listener: TcpListener, waf: Arc<ReloadableWaf>, cfg: Arc<ProxyConfig>) {
         // default 8 MiB each. Evaluation recursion is shallow (chains,
         // JSON depth is capped); 2 MiB is ample.
         let spawned = std::thread::Builder::new().stack_size(2 << 20).spawn(move || loop {
-            let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-            let Ok(job) = next else { return };
+            let Some(job) = jobs.pop() else { return };
             // A bug in one connection must not shrink the pool.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 handle(
@@ -279,9 +368,10 @@ fn run(listener: TcpListener, waf: Arc<ReloadableWaf>, cfg: Arc<ProxyConfig>) {
     let (head_tx, head_rx) = sync_channel::<Pending>(cfg.max_pending_heads.max(1));
     {
         let cfg = cfg.clone();
+        let jobs = jobs.clone();
         let spawned = std::thread::Builder::new()
             .stack_size(2 << 20)
-            .spawn(move || head_reader(head_rx, tx, cfg));
+            .spawn(move || head_reader(head_rx, jobs, cfg));
         if spawned.is_err() {
             // Without the reader no head is ever read: refuse to serve
             // rather than accept connections that would only time out.
@@ -306,7 +396,7 @@ fn run(listener: TcpListener, waf: Arc<ReloadableWaf>, cfg: Arc<ProxyConfig>) {
         let _ = s.set_nodelay(true);
         let ip = peer.ip();
         {
-            let mut m = shared.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            let mut m = shared.per_ip(&ip).lock().unwrap_or_else(|e| e.into_inner());
             let n = m.entry(ip).or_insert(0);
             if *n >= cfg.max_conns_per_ip.max(1) {
                 drop(m);
@@ -354,11 +444,7 @@ fn head_backoff(idle: u32) -> Duration {
 
 /// Reads request heads outside the worker pool, recovering from a panic
 /// instead of taking every future connection down with the reader.
-fn head_reader(
-    intake: std::sync::mpsc::Receiver<Pending>,
-    workers: std::sync::mpsc::SyncSender<Job>,
-    cfg: Arc<ProxyConfig>,
-) {
+fn head_reader(intake: std::sync::mpsc::Receiver<Pending>, workers: Arc<JobQueue>, cfg: Arc<ProxyConfig>) {
     let mut pending: Vec<Pending> = Vec::new();
     let mut pending_bytes = 0usize;
     loop {
@@ -366,6 +452,7 @@ fn head_reader(
             head_loop(&intake, &workers, &cfg, &mut pending, &mut pending_bytes)
         }));
         if r.is_ok() {
+            workers.close();
             return; // listener or workers gone: shutting down
         }
         eprintln!(
@@ -393,7 +480,7 @@ fn head_reader(
 /// growing unchecked.
 fn head_loop(
     intake: &std::sync::mpsc::Receiver<Pending>,
-    workers: &std::sync::mpsc::SyncSender<Job>,
+    workers: &JobQueue,
     cfg: &ProxyConfig,
     pending: &mut Vec<Pending>,
     pending_bytes: &mut usize,
@@ -525,10 +612,9 @@ fn head_loop(
                         buf: p.buf,
                         _slot: p._slot,
                     };
-                    match workers.try_send(job) {
+                    match workers.try_push(job) {
                         Ok(()) => {}
-                        Err(TrySendError::Full(job)) => reject_conn(job.stream, 503),
-                        Err(TrySendError::Disconnected(_)) => return,
+                        Err(job) => reject_conn(job.stream, 503),
                     }
                 }
                 2 => {}
@@ -1435,6 +1521,28 @@ const PROTECTED: &[&[u8]] = &[
     b"x-original-ip",
     b"x-cluster-client-ip",
     b"fastly-client-ip",
+    b"client-ip",
+    b"x-remote-ip",
+    b"x-remote-addr",
+    b"x-proxyuser-ip",
+    b"incap-client-ip",
+    b"x-sucuri-clientip",
+    b"x-azure-clientip",
+    b"x-remote-user",
+    b"remote-user",
+    b"x-original-host",
+    b"x-host",
+    b"via",
+    b"x-http-method",
+    b"x-original-uri",
+    b"x-request-uri",
+    b"x-rewrite-uri",
+    b"x-url-scheme",
+    b"x-scheme",
+    b"x-original-proto",
+    b"front-end-https",
+    b"x-arr-ssl",
+    b"x-waws-unencoded-url",
     b"x-api-key",
     b"content-security-policy",
     b"strict-transport-security",
@@ -1448,12 +1556,78 @@ const PROTECTED: &[&[u8]] = &[
     b"cross-origin-embedder-policy",
 ];
 
+/// Client-identity headers a backend (or an auth layer in front of it)
+/// may trust for the client IP or the authenticated user. At the edge
+/// (`forwarded_for`) every one is client-spoofable, so all are dropped
+/// and only the peer actually seen is substituted; in trusted-chain
+/// mode (`forwarded_for` off) they pass through as the opt-in.
+/// Prefixes cover the families: `x-forwarded-*`, `x-auth-request-*`
+/// (oauth2-proxy style user/email/groups), `x-ssl-client-*` (client
+/// certificate identity injected by a terminating proxy).
+const IDENTITY_HEADERS: &[&[u8]] = &[
+    b"forwarded",
+    b"x-real-ip",
+    b"true-client-ip",
+    b"cf-connecting-ip",
+    b"x-client-ip",
+    b"x-original-ip",
+    b"x-cluster-client-ip",
+    b"fastly-client-ip",
+    b"client-ip",
+    b"x-remote-ip",
+    b"x-remote-addr",
+    b"x-proxyuser-ip",
+    b"incap-client-ip",
+    b"x-sucuri-clientip",
+    b"x-azure-clientip",
+    b"x-remote-user",
+    b"remote-user",
+    b"x-original-host",
+    b"x-host",
+    b"via",
+];
+const IDENTITY_PREFIXES: &[&[u8]] = &[b"x-forwarded-", b"x-auth-request-", b"x-ssl-client-"];
+
+/// Method/URL/scheme override headers: they make the backend route a
+/// different request than the one inspected, so they are stripped in
+/// both modes, trusted chain included.
+const OVERRIDE_HEADERS: &[&[u8]] = &[
+    b"x-http-method-override",
+    b"x-method-override",
+    b"x-original-method",
+    b"x-original-url",
+    b"x-rewrite-url",
+    b"x-http-method",
+    b"x-original-uri",
+    b"x-request-uri",
+    b"x-rewrite-uri",
+    b"x-url-scheme",
+    b"x-scheme",
+    b"x-original-proto",
+    b"front-end-https",
+    b"x-arr-ssl",
+    b"x-waws-unencoded-url",
+];
+
+fn is_identity_header(k: &[u8]) -> bool {
+    IDENTITY_HEADERS.iter().any(|x| k.eq_ignore_ascii_case(x))
+        || IDENTITY_PREFIXES
+            .iter()
+            .any(|p| k.len() >= p.len() && k[..p.len()].eq_ignore_ascii_case(p))
+}
+
+fn is_override_header(k: &[u8]) -> bool {
+    OVERRIDE_HEADERS.iter().any(|x| k.eq_ignore_ascii_case(x))
+}
+
 fn connection_names_protected(h: &Head) -> bool {
     list_tokens(h, b"connection").any(|t| {
         PROTECTED.contains(&t.as_slice())
             || t.starts_with(b"sec-")
             || t.starts_with(b"access-control-")
             || t.starts_with(b"x-forwarded-")
+            || t.starts_with(b"x-auth-request-")
+            || t.starts_with(b"x-ssl-client-")
     })
 }
 
@@ -1543,6 +1717,11 @@ fn proxy_one(
         return Err(Fail::Status(400));
     }
     let (method, target, version) = (parts[0], parts[1], parts[2]);
+    if method.eq_ignore_ascii_case(b"CONNECT") && !cfg.allow_connect {
+        // Refused before inspection/forwarding: the tunnel target is
+        // arbitrary and post-2xx bytes are opaque (see allow_connect).
+        return Err(Fail::Status(405));
+    }
     let framing = request_framing(&head, version, cfg.max_body)?;
     let forward_target = origin_form(target, &head)?;
 
@@ -1665,32 +1844,11 @@ fn proxy_one(
         // At the edge, client-supplied identity headers are spoofable:
         // drop them all and substitute the peer we actually saw.
         // Compared case-insensitively in place, no lowercased copy.
-        let identity = cfg.forwarded_for
-            && (k.eq_ignore_ascii_case(b"x-real-ip")
-                || k.eq_ignore_ascii_case(b"forwarded")
-                || (k.len() >= 12 && k[..12].eq_ignore_ascii_case(b"x-forwarded-"))
-                || [
-                    b"true-client-ip".as_slice(),
-                    b"cf-connecting-ip",
-                    b"x-client-ip",
-                    b"x-original-ip",
-                    b"x-cluster-client-ip",
-                    b"fastly-client-ip",
-                ]
-                .iter()
-                .any(|x| k.eq_ignore_ascii_case(x)));
+        let identity = cfg.forwarded_for && is_identity_header(k);
         // Method/URL override headers make the backend route a different
         // request than the one inspected: strip them so the backend sees
         // exactly the method and target the rules decided on.
-        let override_hdr = [
-            b"x-http-method-override".as_slice(),
-            b"x-method-override",
-            b"x-original-method",
-            b"x-original-url",
-            b"x-rewrite-url",
-        ]
-        .iter()
-        .any(|x| k.eq_ignore_ascii_case(x));
+        let override_hdr = is_override_header(k);
         if is_hop(k, &drop_set)
             || k.eq_ignore_ascii_case(b"expect")
             || identity

@@ -26,14 +26,19 @@ mod pikevm;
 use crate::ahocorasick::AhoCorasick;
 pub use crate::budget::Timeout;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub use backtrack::{global_bytes as backtrack_memory_in_use, set_global_cap as set_backtrack_memory_limit};
 pub use compile::MAX_GROUPS;
 pub use dfa::{global_bytes as dfa_memory_in_use, set_global_cap as set_dfa_memory_limit};
 
-/// Caches kept per regex for reuse by concurrent threads (more are created on
-/// demand and dropped after use, so memory stays bounded under bursts).
+/// Private caches kept per regex for reuse by concurrent threads
+/// (more are created on demand and dropped after use, so memory stays
+/// bounded under bursts). The pool is deliberately far smaller than a
+/// many-worker server: warm DFA states are shared through an
+/// immutable snapshot (see `dfa::SharedDfa`) instead of retaining a
+/// private cache per worker per regex, which would multiply memory
+/// by workers x rules.
 const POOL_MAX: usize = 16;
 
 /// Maximum NFA instructions per pattern.
@@ -58,17 +63,18 @@ impl fmt::Display for RegexError {
 
 impl std::error::Error for RegexError {}
 
+/// Required-literal prefilter. For `(?i)` patterns whose `s`/`k` also
+/// match U+017F / U+212A, the lead bytes of those characters (0xC5,
+/// 0xE2) are extra one-byte literals of the same automaton: one pass
+/// instead of a separate scan of the whole input before the automaton,
+/// and the shared scan sees exactly the same literal set.
 struct Prefilter {
     ac: AhoCorasick,
-    guard: bool,
 }
 
 impl Prefilter {
     #[inline]
     fn may_match(&self, input: &[u8]) -> Result<bool, Timeout> {
-        if self.guard && input.iter().any(|&b| b == 0xC5 || b == 0xE2) {
-            return Ok(true);
-        }
         // A timeout here is inconclusive, not "no literal present":
         // propagate it so try_* fails closed instead of guessing.
         Ok(self.ac.find_checked(input)?.is_some())
@@ -88,6 +94,12 @@ struct Cache {
     /// inputs still try the DFA, which may decide them before any
     /// flush. Verdicts are unchanged either way; only routing moves.
     dfa_thrash_min_len: Option<usize>,
+    /// Same negative memory for start-cutoff DFA scans, kept separate:
+    /// cutoff scans thrash on nested counted repetition (the
+    /// no-inject state set ages through many configurations) even
+    /// though the normal saturated DFA scan is fast, and recording
+    /// that against the normal gate would poison it.
+    cutoff_thrash_min_len: Option<usize>,
 }
 
 impl Cache {
@@ -148,6 +160,9 @@ pub struct Regex {
     bt_first: bool,
     /// Shared bit-parallel table, built on first DFA thrash.
     bitpar: Mutex<BitParSlot>,
+    /// Immutable DFA snapshot shared by all workers (large programs
+    /// only; small programs rebuild cheaply from the private pool).
+    shared_dfa: RwLock<Option<Arc<dfa::SharedDfa>>>,
 }
 
 impl fmt::Debug for Regex {
@@ -187,9 +202,15 @@ impl Regex {
             compile::compile_compact(&parsed.hir, prog_limit, true).filter(|c| c.insts.len() < prog.insts.len());
         let compact_cap =
             compile::compile_compact(&parsed.hir, prog_limit, false).filter(|c| c.insts.len() < prog.insts.len());
-        let prefilter = literal::extract(&parsed.hir).map(|e| Prefilter {
-            ac: AhoCorasick::new(&e.lits),
-            guard: e.guard,
+        let prefilter = literal::extract(&parsed.hir).map(|e| {
+            let mut lits = e.lits;
+            if e.guard {
+                lits.push(vec![0xC5]);
+                lits.push(vec![0xE2]);
+            }
+            Prefilter {
+                ac: AhoCorasick::new(&lits),
+            }
         });
         // Backtracker-first only pays off when the program is large
         // because of repetition copies (huge DFA states per position).
@@ -208,6 +229,7 @@ impl Regex {
             budget: dfa_budget,
             bt_first,
             bitpar: Mutex::new(BitParSlot::Unknown),
+            shared_dfa: RwLock::new(None),
         })
     }
 
@@ -364,6 +386,7 @@ impl Regex {
                 pike: None,
                 bitpar: bitpar::Scratch::default(),
                 dfa_thrash_min_len: None,
+                cutoff_thrash_min_len: None,
             })
         })
     }
@@ -375,6 +398,153 @@ impl Regex {
         if g.len() < per_shard_max {
             g.push(c);
         }
+    }
+
+    /// Rough retained size of this compiled regex, for bounding
+    /// caches of dynamic (macro-built) patterns by bytes, not just
+    /// entry count: a 20k-instruction pattern must not cost the same
+    /// cache slot as a 10-instruction one.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let prog_bytes = |p: &compile::Program| p.insts.len() * 32 + p.sets.len() * 32 + 256;
+        self.pattern.len()
+            + prog_bytes(&self.prog)
+            + self.compact.as_ref().map_or(0, prog_bytes)
+            + self.compact_cap.as_ref().map_or(0, prog_bytes)
+            + 8192 // pool shards, prefilter, snapshot bookkeeping (DFA state memory is charged to the global DFA ceiling separately)
+    }
+
+    fn shared_dfa(&self) -> Option<Arc<dfa::SharedDfa>> {
+        if self.prog.insts.len() < 128 {
+            return None;
+        }
+        self.shared_dfa.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Publishes the private cache's DFA states as the shared
+    /// snapshot when it has grown materially past the current one.
+    fn maybe_publish(&self, c: &Cache) {
+        if self.prog.insts.len() < 128 {
+            return;
+        }
+        let states = c.dfa.state_count();
+        if states == 0 {
+            return;
+        }
+        if let Some(cur) = self.shared_dfa() {
+            if states < cur.state_count() + (cur.state_count() / 4).max(16) {
+                return;
+            }
+        }
+        if let Some(snap) = c.dfa.snapshot() {
+            let mut g = self.shared_dfa.write().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().map_or(true, |cur| snap.state_count() > cur.state_count()) {
+                *g = Some(snap);
+            }
+        }
+    }
+
+    /// Earliest match start, by binary search on the monotone
+    /// predicate "a match starts at or before k" (DFA with start
+    /// injection cut off at k). `end` is the earliest match end from
+    /// the DFA gate, an upper bound on the start. `Ok(None)` when the
+    /// snapshot misses and no private cache was supplied, or the DFA
+    /// thrashes: the caller falls back to the unanchored search.
+    fn earliest_start(
+        &self,
+        input: &[u8],
+        end: usize,
+        lo_bound: usize,
+        mut cache: Option<&mut Cache>,
+    ) -> Result<Option<usize>, Timeout> {
+        if self.prog.anchored {
+            return Ok(Some(0));
+        }
+        if let Some(c) = cache.as_deref() {
+            if c.cutoff_thrash_min_len.is_some_and(|min| input.len() >= min) {
+                // Snapshot may still answer; private scans would thrash.
+                if self.shared_dfa().is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        let snap = self.shared_dfa();
+        let (mut lo, mut hi) = (lo_bound.min(end), end);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let verdict = match snap.as_ref().and_then(|s| s.scan(&self.prog, input, Some(mid))) {
+                Some((v, _)) => Some(v),
+                None => match cache.as_deref_mut() {
+                    Some(c) => {
+                        if c.cutoff_thrash_min_len.is_some_and(|min| input.len() >= min) {
+                            return Ok(None);
+                        }
+                        match dfa::scan(&self.prog, &mut c.dfa, input, Some(mid))? {
+                            Some((v, _)) => Some(v),
+                            None => {
+                                c.cutoff_thrash_min_len =
+                                    Some(c.cutoff_thrash_min_len.map_or(input.len(), |min| min.min(input.len())));
+                                None
+                            }
+                        }
+                    }
+                    None => return Ok(None),
+                },
+            };
+            match verdict {
+                Some(true) => hi = mid,
+                Some(false) => lo = mid + 1,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(lo))
+    }
+
+    /// Program used for anchored capture extraction (same choice as
+    /// the unanchored routing: compact only when it is much smaller
+    /// or the program is small).
+    fn extraction_prog(&self) -> &compile::Program {
+        if self.compact_first(&self.compact_cap) || self.prog.insts.len() <= 512 {
+            if let Some(c) = &self.compact_cap {
+                return c;
+            }
+        }
+        &self.prog
+    }
+
+    /// Whether anchored extraction pays: restarting the search at
+    /// every position costs O(end x insts); binary search costs
+    /// O(end log end) DFA steps plus one anchored DFS. Only when the
+    /// restart product is large and the match is not near the start.
+    fn should_anchor(&self, end: usize) -> bool {
+        let insts = self.extraction_prog().insts.len();
+        !self.prog.anchored && end >= 1024 && insts >= 128 && insts.saturating_mul(end) > 2_000_000
+    }
+
+    /// Capture extraction anchored at a candidate start.
+    /// `Ok(Some(true))` with slots filled; abort/false falls back to
+    /// the exact unanchored search (never a guessed verdict).
+    fn anchored_captures(
+        &self,
+        input: &[u8],
+        start: usize,
+        slots: &mut [u32],
+        step_cap: u64,
+    ) -> Result<Option<bool>, Timeout> {
+        let prog = self.extraction_prog();
+        if !backtrack::eligible_capped(prog, input) {
+            return Ok(None);
+        }
+        backtrack::search_anchored(prog, input, start, slots, step_cap, backtrack::MAX_CALL_BYTES)
+    }
+
+    /// Step cap for anchored extraction at the proven earliest start:
+    /// a greedy anchored match costs O(input + insts) steps with a
+    /// small constant; the cap is a generous multiple, aborting to
+    /// the exact search on partition explosions instead of paying
+    /// the full proof here and again there.
+    fn anchored_step_cap(&self, input_len: usize) -> u64 {
+        let insts = self.extraction_prog().insts.len() as u64;
+        (8 * (input_len as u64 + insts) + 65_536).clamp(65_536, 8_000_000)
     }
 
     /// Never fails. Under an expired transaction deadline it may return
@@ -390,6 +560,19 @@ impl Regex {
                 return Ok(false);
             }
         }
+        self.try_is_match_unfiltered(input)
+    }
+
+    /// Literals of the prefilter (lowercased; any of them must occur, ASCII
+    /// case-insensitively, for the regex to match), when it has one.
+    pub fn prefilter_literals(&self) -> Option<&[Vec<u8>]> {
+        self.prefilter.as_ref().map(|p| p.ac.patterns())
+    }
+
+    /// [`Regex::try_is_match`] without the literal prefilter: for callers
+    /// that already know one of [`Regex::prefilter_literals`] occurs in
+    /// `input` (a shared scan). Exact either way; only the scan is skipped.
+    pub fn try_is_match_unfiltered(&self, input: &[u8]) -> Result<bool, Timeout> {
         // Compact program (native counted repetition), before the DFA
         // only when it is much smaller than the expanded program.
         if self.compact_first(&self.compact) {
@@ -421,37 +604,49 @@ impl Regex {
                 return Ok(r);
             }
         }
+        // Shared snapshot first: every worker reuses the warm DFA
+        // instead of rebuilding it when the private pool (32 caches)
+        // is far smaller than the worker count.
+        if let Some(snap) = self.shared_dfa() {
+            if let Some((v, _)) = snap.scan(&self.prog, input, None) {
+                return Ok(v);
+            }
+        }
         let mut c = self.take_cache();
         let dfa_r = if c.dfa_worth_trying(input.len()) {
-            dfa::is_match(&self.prog, &mut c.dfa, input)
+            dfa::scan(&self.prog, &mut c.dfa, input, None)
         } else {
             Ok(None)
         };
         let r = match dfa_r {
-            Ok(Some(r)) => Ok(r),
+            Ok(Some((r, _))) => Ok(r),
             Ok(None) => {
                 c.note_dfa_thrash(input.len());
                 // DFA thrashing: exact compact search when available
                 // (anchored counted repetition thrashes the DFA and the
                 // Pike VM costs O(insts x input) on the expanded prog).
-                if let Some(r) = self.compact_search(&self.compact, input, &mut []) {
-                    if let Some(r) = r? {
-                        self.give_cache(c);
-                        return Ok(r);
-                    }
-                }
-                // Bit-parallel simulation first, Pike VM as exact fallback.
-                let prog = &self.prog;
-                match self.bitpar_table() {
-                    Some(t) => t.is_match(prog, input, &mut c.bitpar),
+                let compact_r = match self.compact_search(&self.compact, input, &mut []) {
+                    Some(r) => r?,
+                    None => None,
+                };
+                match compact_r {
+                    Some(r) => Ok(r),
                     None => {
-                        let pike = c.pike.get_or_insert_with(|| pikevm::PikeCache::new(prog));
-                        pikevm::search(prog, pike, input, &mut [])
+                        // Bit-parallel simulation first, Pike VM as exact fallback.
+                        let prog = &self.prog;
+                        match self.bitpar_table() {
+                            Some(t) => t.is_match(prog, input, &mut c.bitpar),
+                            None => {
+                                let pike = c.pike.get_or_insert_with(|| pikevm::PikeCache::new(prog));
+                                pikevm::search(prog, pike, input, &mut [])
+                            }
+                        }
                     }
                 }
             }
             Err(t) => Err(t),
         };
+        self.maybe_publish(&c);
         self.give_cache(c);
         r
     }
@@ -468,6 +663,12 @@ impl Regex {
                 return Ok(None);
             }
         }
+        self.try_captures_unfiltered(input)
+    }
+
+    /// [`Regex::try_captures`] without the literal prefilter (see
+    /// [`Regex::try_is_match_unfiltered`]).
+    pub fn try_captures_unfiltered(&self, input: &[u8]) -> Result<Option<Captures>, Timeout> {
         // Compact capture program: cheap capped attempt first (a greedy
         // match decides in O(input) steps, anchored or not). On abort,
         // unanchored programs fall through to the DFA-first gate below;
@@ -525,36 +726,122 @@ impl Regex {
                 return Ok(Some(slots_to_captures(&slots)));
             }
         }
-        let mut c = self.take_cache();
         // DFA-first: the DFA runs the same program; if it proves no match,
         // the PikeVM is never entered (it is ~30x slower and explodes on
         // large nested bounded-repetition programs, e.g. (a{1,100}){1,100}$
         // with 20,203 instructions: ~1s even without matching). If the DFA
-        // matches or gives up on cache thrash (None), the PikeVM decides
-        // and extracts the groups.
-        // Declared cost: a matching input pays for the double scan.
-        let dfa_r = if c.dfa_worth_trying(input.len()) {
-            dfa::is_match(&self.prog, &mut c.dfa, input)
-        } else {
-            Ok(None)
-        };
+        // matches or gives up on cache thrash (None), extraction below
+        // decides and fills the groups. The shared snapshot is tried
+        // before taking a private cache, so many workers neither
+        // rebuild the DFA nor churn the bounded pool on a hit.
+        let mut cache: Option<Box<Cache>> = None;
         let mut dfa_unknown = false;
-        match dfa_r {
-            Ok(Some(false)) => {
-                self.give_cache(c);
-                return Ok(None);
+        let mut match_end: Option<usize> = None;
+        let snap_verdict = self.shared_dfa().and_then(|snap| snap.scan(&self.prog, input, None));
+        match snap_verdict {
+            Some((false, _)) => return Ok(None),
+            Some((true, end)) => match_end = end,
+            None => {
+                let mut c = self.take_cache();
+                let dfa_r = if c.dfa_worth_trying(input.len()) {
+                    dfa::scan(&self.prog, &mut c.dfa, input, None)
+                } else {
+                    Ok(None)
+                };
+                match dfa_r {
+                    Ok(Some((false, _))) => {
+                        self.maybe_publish(&c);
+                        self.give_cache(c);
+                        return Ok(None);
+                    }
+                    Err(t) => {
+                        self.give_cache(c);
+                        return Err(t);
+                    }
+                    Ok(None) => {
+                        c.note_dfa_thrash(input.len());
+                        dfa_unknown = true;
+                    }
+                    Ok(Some((true, end))) => match_end = end,
+                }
+                cache = Some(c);
             }
-            Err(t) => {
-                self.give_cache(c);
-                return Err(t);
-            }
-            Ok(None) => {
-                c.note_dfa_thrash(input.len());
-                dfa_unknown = true;
-            }
-            _ => {}
         }
         let mut slots = vec![pikevm::NONE; self.prog.nslots];
+        // Anchored extraction: when the match is late and the program
+        // large, restarting the capture search at every position is
+        // O(input x insts) (measured ~950x the DFA verdict on a large
+        // alternation, and a 8k->16k cliff on nested counted
+        // repetition where partitions from early starts are re-proved
+        // per start). The DFA instead binary-searches the earliest
+        // match start (monotone start-cutoff predicate), and one
+        // anchored DFS from there yields the same leftmost-first
+        // captures. Any abort falls through to the exact search below.
+        if let Some(end) = match_end {
+            if self.should_anchor(end) {
+                // Bounded match length gives a lower bound on the
+                // start: no match starts before end - max_len (it
+                // would end before the earliest end). Trying anchored
+                // extraction upward from that bound usually lands on
+                // the earliest start in a few trials -- and avoids
+                // cutoff DFA scans entirely on nested counted
+                // repetition, where they thrash. A trial that proves
+                // no match at its start advances; an abort stops the
+                // trials and binary search / exact search decides.
+                let lo_bound = self.prog.max_len.map_or(0, |m| end.saturating_sub(m));
+                if self.prog.max_len.is_some() {
+                    let insts = self.extraction_prog().insts.len() as u64;
+                    let trial_cap =
+                        (16 * insts + 4 * self.prog.max_len.unwrap_or(0) as u64 + 8192).clamp(8192, 1_000_000);
+                    for trial in 0..32usize {
+                        let start = lo_bound + trial;
+                        if start > end {
+                            break;
+                        }
+                        match self.anchored_captures(input, start, &mut slots, trial_cap)? {
+                            Some(true) => {
+                                if let Some(c) = cache.take() {
+                                    self.maybe_publish(&c);
+                                    self.give_cache(c);
+                                }
+                                return Ok(Some(slots_to_captures(&slots)));
+                            }
+                            Some(false) => {
+                                for v in slots.iter_mut() {
+                                    *v = pikevm::NONE;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                {
+                    let mut start = self.earliest_start(input, end, lo_bound, None)?;
+                    if start.is_none() {
+                        if cache.is_none() {
+                            cache = Some(self.take_cache());
+                        }
+                        start = self.earliest_start(input, end, lo_bound, cache.as_deref_mut())?;
+                        if let Some(c) = &cache {
+                            self.maybe_publish(c);
+                        }
+                    }
+                    if let Some(start) = start {
+                        let cap = self.anchored_step_cap(input.len());
+                        if let Some(true) = self.anchored_captures(input, start, &mut slots, cap)? {
+                            if let Some(c) = cache.take() {
+                                self.maybe_publish(&c);
+                                self.give_cache(c);
+                            }
+                            return Ok(Some(slots_to_captures(&slots)));
+                        }
+                        for v in slots.iter_mut() {
+                            *v = pikevm::NONE;
+                        }
+                    }
+                }
+            }
+        }
         // DFA proved a match or thrashed: compact exact search extracts
         // captures when the compact program is much smaller (nested
         // counted repetition) or the program is small (`(a+)` over a
@@ -564,7 +851,10 @@ impl Regex {
         if self.compact_first(&self.compact_cap) || self.prog.insts.len() <= 512 {
             if let Some(r) = self.compact_search(&self.compact_cap, input, &mut slots) {
                 if let Some(ok) = r? {
-                    self.give_cache(c);
+                    if let Some(c) = cache.take() {
+                        self.maybe_publish(&c);
+                        self.give_cache(c);
+                    }
                     if !ok {
                         return Ok(None);
                     }
@@ -579,13 +869,16 @@ impl Regex {
         // capture extraction below.
         if dfa_unknown {
             if let Some(t) = self.bitpar_table() {
+                let c = cache.get_or_insert_with(|| self.take_cache());
                 match t.is_match(&self.prog, input, &mut c.bitpar) {
                     Ok(false) => {
+                        let c = cache.take().unwrap();
                         self.give_cache(c);
                         return Ok(None);
                     }
                     Ok(true) => {}
                     Err(t) => {
+                        let c = cache.take().unwrap();
                         self.give_cache(c);
                         return Err(t);
                     }
@@ -615,11 +908,15 @@ impl Regex {
             Some(ok) => Ok(ok),
             None => {
                 let prog = &self.prog;
+                let c = cache.get_or_insert_with(|| self.take_cache());
                 let pike = c.pike.get_or_insert_with(|| pikevm::PikeCache::new(prog));
                 pikevm::search(prog, pike, input, &mut slots)
             }
         };
-        self.give_cache(c);
+        if let Some(c) = cache.take() {
+            self.maybe_publish(&c);
+            self.give_cache(c);
+        }
         if !ok? {
             return Ok(None);
         }

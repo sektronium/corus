@@ -63,6 +63,10 @@ pub struct Program {
     /// first; a large alternation of literals has `expanded == 0` and
     /// the DFA decides it far faster.
     pub expanded: usize,
+    /// Maximum match length in bytes, when bounded. With the DFA's
+    /// earliest match end `e`, no match can start before
+    /// `e - max_len`, which bounds the anchored-extraction search.
+    pub max_len: Option<usize>,
 }
 
 /// Only groups 0..=9 are tracked (TX.0 .. TX.9, ModSecurity semantics).
@@ -90,6 +94,13 @@ struct Compiler {
     /// totals descending), so only the is-match compact program uses it.
     collapse: bool,
     used_count: bool,
+    /// Nonzero while compiling the body of an unbounded loop (star/plus). A
+    /// Count there can be re-entered through the loop's back edge while
+    /// its first enumeration is still on the DFS path; the expanded
+    /// program prunes that re-entry at the inner loop state, which a Count
+    /// does not have, so the capture program (whose DFS order must equal
+    /// the expanded one) never emits Count inside a loop.
+    loop_depth: u32,
 }
 
 pub fn compile(hir: &Hir, limit: usize) -> Result<Program, RegexError> {
@@ -134,6 +145,7 @@ fn compile_inner(hir: &Hir, limit: usize, compact: bool, collapse: bool) -> Resu
         copy_depth: 0,
         expanded: 0,
         used_count: false,
+        loop_depth: 0,
     };
     let s0 = c.push(Inst::Save { slot: 0, next: 0 })?;
     let f = c.c(hir)?;
@@ -152,7 +164,35 @@ fn compile_inner(hir: &Hir, limit: usize, compact: bool, collapse: bool) -> Resu
         classes,
         has_count: c.used_count,
         expanded: c.expanded,
+        max_len: max_len(hir),
     })
+}
+
+/// Maximum match length in bytes (`None` = unbounded).
+fn max_len(h: &Hir) -> Option<usize> {
+    match h {
+        Hir::Empty | Hir::Look(_) => Some(0),
+        Hir::Class(_) => Some(1),
+        // Fold s/k also match the multi-byte U+017F / U+212A.
+        Hir::Fold(b's') => Some(2),
+        Hir::Fold(b'k') => Some(3),
+        Hir::Fold(_) => Some(1),
+        Hir::Literal(b) => Some(b.len()),
+        Hir::Seq(items) => items
+            .iter()
+            .try_fold(0usize, |acc, i| max_len(i).map(|m| acc.saturating_add(m))),
+        Hir::Alt(items) => items
+            .iter()
+            .map(max_len)
+            .collect::<Option<Vec<_>>>()
+            .map(|v| v.into_iter().max().unwrap_or(0)),
+        Hir::Repeat { hir, max, .. } => match (max_len(hir), max) {
+            (Some(0), _) => Some(0),
+            (Some(m), Some(q)) => Some(m.saturating_mul(*q as usize)),
+            _ => None,
+        },
+        Hir::Group { hir, .. } => max_len(hir),
+    }
 }
 
 fn nullable(h: &Hir) -> bool {
@@ -495,7 +535,9 @@ impl Compiler {
                     }
                 }
             }
-            if big {
+            // Capture program: never inside a loop (see `loop_depth`);
+            // `(.*?)*x` would otherwise report a longer span than Go.
+            if big && (self.collapse || self.loop_depth == 0) {
                 if let Some(set) = atom_set(h) {
                     let id = match self.set_ids.get(&set) {
                         Some(&id) => id,
@@ -563,7 +605,10 @@ impl Compiler {
             return Ok(Frag { start: sp, holes });
         }
         let sp = self.push(Inst::Split { x: 0, y: 0 })?;
-        let f = self.c(h)?;
+        self.loop_depth += 1;
+        let f = self.c(h);
+        self.loop_depth -= 1;
+        let f = f?;
         self.patch(&f.holes, sp);
         if greedy {
             self.set_split(sp, Some(f.start), None);
@@ -581,7 +626,10 @@ impl Compiler {
     }
 
     fn plus(&mut self, h: &Hir, greedy: bool) -> Result<Frag, RegexError> {
-        let f = self.c(h)?;
+        self.loop_depth += 1;
+        let f = self.c(h);
+        self.loop_depth -= 1;
+        let f = f?;
         let sp = self.push(Inst::Split { x: 0, y: 0 })?;
         self.patch(&f.holes, sp);
         if greedy {

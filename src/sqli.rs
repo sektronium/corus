@@ -45,15 +45,36 @@ impl Word {
     fn new(s: &[u8]) -> Word {
         let mut w = Word::default();
         let n = s.len().min(32);
+        let mut high = false;
         for (d, c) in w.b.iter_mut().zip(s.iter().take(32)) {
+            high |= *c >= 0x80;
             *d = c.to_ascii_lowercase();
         }
-        w.n = n as u8;
+        // Token text is only ever compared against ASCII literals.
+        // Text that is not valid UTF-8 (including a multi-byte
+        // character split by the 32-byte truncation) reads as empty,
+        // exactly as the former `from_utf8(..).unwrap_or("")` accessor
+        // presented it -- but decided once here instead of validating
+        // UTF-8 on every comparison in the checker.
+        w.n = if high && std::str::from_utf8(&w.b[..n]).is_err() {
+            0
+        } else {
+            n as u8
+        };
         w
     }
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.b[..self.n as usize]).unwrap_or("")
+    fn as_bytes(&self) -> &[u8] {
+        &self.b[..self.n as usize]
     }
+}
+
+/// Trims leading backtick identifier markers (the byte-slice form of
+/// `trim_start_matches('`')` on token text).
+fn trim_backticks(mut s: &[u8]) -> &[u8] {
+    while s.first() == Some(&b'`') {
+        s = &s[1..];
+    }
+    s
 }
 
 impl PartialEq for Word {
@@ -70,97 +91,478 @@ struct Tok {
 
 const MAX_TOKENS: usize = 4096;
 
-fn classify(w: &str) -> T {
-    match w {
-        "union" | "except" | "intersect" => T::Union,
-        "select" => T::Select,
-        "from" => T::From,
-        "where" => T::Where,
-        "into" => T::Into,
-        "and" | "or" | "xor" => T::Logic,
-        "not" | "like" | "rlike" | "regexp" | "is" | "in" | "between" | "sounds" | "div" | "mod" | "escape" => T::Op,
-        "insert" | "update" | "delete" | "drop" | "create" | "alter" | "truncate" | "exec" | "execute" | "declare"
-        | "shutdown" | "grant" | "revoke" | "merge" | "call" | "rename" | "handler" => T::Stmt,
-        "waitfor" => T::Waitfor,
-        "having" | "limit" | "offset" | "procedure" | "case" | "when" | "then" | "else" | "end" | "null"
-        | "distinct" | "all" | "as" | "on" | "join" | "top" | "values" | "table" | "database" | "schema" | "exists"
-        | "binary" | "delay" | "outfile" | "dumpfile" | "set" | "begin" | "information_schema" | "sysobjects"
-        | "dual" | "desc" | "asc" | "true" | "false" => T::Kw,
+/// Inline byte equality for short token text: slice `==` and
+/// byte-string match patterns lower to `memcmp` calls at these
+/// lengths, which measured slower than the comparisons they replaced.
+#[inline]
+fn word_eq(w: &[u8], p: &[u8]) -> bool {
+    if w.len() != p.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < w.len() {
+        if w[i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn classify(w: &[u8]) -> T {
+    // Length dispatch first: most words share their length with only
+    // a handful of keywords, and each candidate check rejects on the
+    // first differing byte.
+    match w.len() {
+        2 => {
+            if word_eq(w, b"or") {
+                return T::Logic;
+            }
+            if word_eq(w, b"is") {
+                return T::Op;
+            }
+            if word_eq(w, b"in") {
+                return T::Op;
+            }
+            if word_eq(w, b"as") {
+                return T::Kw;
+            }
+            if word_eq(w, b"on") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        3 => {
+            if word_eq(w, b"and") {
+                return T::Logic;
+            }
+            if word_eq(w, b"xor") {
+                return T::Logic;
+            }
+            if word_eq(w, b"not") {
+                return T::Op;
+            }
+            if word_eq(w, b"div") {
+                return T::Op;
+            }
+            if word_eq(w, b"mod") {
+                return T::Op;
+            }
+            if word_eq(w, b"end") {
+                return T::Kw;
+            }
+            if word_eq(w, b"all") {
+                return T::Kw;
+            }
+            if word_eq(w, b"top") {
+                return T::Kw;
+            }
+            if word_eq(w, b"set") {
+                return T::Kw;
+            }
+            if word_eq(w, b"asc") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        4 => {
+            if word_eq(w, b"from") {
+                return T::From;
+            }
+            if word_eq(w, b"into") {
+                return T::Into;
+            }
+            if word_eq(w, b"like") {
+                return T::Op;
+            }
+            if word_eq(w, b"drop") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"exec") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"call") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"case") {
+                return T::Kw;
+            }
+            if word_eq(w, b"when") {
+                return T::Kw;
+            }
+            if word_eq(w, b"then") {
+                return T::Kw;
+            }
+            if word_eq(w, b"else") {
+                return T::Kw;
+            }
+            if word_eq(w, b"null") {
+                return T::Kw;
+            }
+            if word_eq(w, b"join") {
+                return T::Kw;
+            }
+            if word_eq(w, b"dual") {
+                return T::Kw;
+            }
+            if word_eq(w, b"desc") {
+                return T::Kw;
+            }
+            if word_eq(w, b"true") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        5 => {
+            if word_eq(w, b"union") {
+                return T::Union;
+            }
+            if word_eq(w, b"where") {
+                return T::Where;
+            }
+            if word_eq(w, b"rlike") {
+                return T::Op;
+            }
+            if word_eq(w, b"alter") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"grant") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"merge") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"limit") {
+                return T::Kw;
+            }
+            if word_eq(w, b"table") {
+                return T::Kw;
+            }
+            if word_eq(w, b"delay") {
+                return T::Kw;
+            }
+            if word_eq(w, b"begin") {
+                return T::Kw;
+            }
+            if word_eq(w, b"false") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        6 => {
+            if word_eq(w, b"except") {
+                return T::Union;
+            }
+            if word_eq(w, b"select") {
+                return T::Select;
+            }
+            if word_eq(w, b"regexp") {
+                return T::Op;
+            }
+            if word_eq(w, b"sounds") {
+                return T::Op;
+            }
+            if word_eq(w, b"escape") {
+                return T::Op;
+            }
+            if word_eq(w, b"insert") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"update") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"delete") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"create") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"revoke") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"rename") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"having") {
+                return T::Kw;
+            }
+            if word_eq(w, b"offset") {
+                return T::Kw;
+            }
+            if word_eq(w, b"values") {
+                return T::Kw;
+            }
+            if word_eq(w, b"schema") {
+                return T::Kw;
+            }
+            if word_eq(w, b"exists") {
+                return T::Kw;
+            }
+            if word_eq(w, b"binary") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        7 => {
+            if word_eq(w, b"between") {
+                return T::Op;
+            }
+            if word_eq(w, b"execute") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"declare") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"handler") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"waitfor") {
+                return T::Waitfor;
+            }
+            if word_eq(w, b"outfile") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        8 => {
+            if word_eq(w, b"truncate") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"shutdown") {
+                return T::Stmt;
+            }
+            if word_eq(w, b"distinct") {
+                return T::Kw;
+            }
+            if word_eq(w, b"database") {
+                return T::Kw;
+            }
+            if word_eq(w, b"dumpfile") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        9 => {
+            if word_eq(w, b"intersect") {
+                return T::Union;
+            }
+            if word_eq(w, b"procedure") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        10 => {
+            if word_eq(w, b"sysobjects") {
+                return T::Kw;
+            }
+            T::Name
+        }
+        18 => {
+            if word_eq(w, b"information_schema") {
+                return T::Kw;
+            }
+            T::Name
+        }
         _ => T::Name,
     }
 }
 
 /// Functions with no benign reading in an argument: time delay, file and
 /// command access, error-based extraction.
-const DANGEROUS_FUNCS: &[&str] = &[
-    "sleep",
-    "benchmark",
-    "pg_sleep",
-    "load_file",
-    "extractvalue",
-    "updatexml",
-    "xp_cmdshell",
-    "sp_executesql",
-    "sp_oacreate",
-    "sys_eval",
-    "sys_exec",
-    "dbms_pipe.receive_message",
-    "dbms_lock.sleep",
-    "utl_http.request",
-    "utl_inaddr.get_host_address",
-    "pg_read_file",
-    "lo_import",
+const DANGEROUS_FUNCS: &[&[u8]] = &[
+    b"benchmark",
+    b"dbms_lock.sleep",
+    b"dbms_pipe.receive_message",
+    b"extractvalue",
+    b"lo_import",
+    b"load_file",
+    b"pg_read_file",
+    b"pg_sleep",
+    b"sleep",
+    b"sp_executesql",
+    b"sp_oacreate",
+    b"sys_eval",
+    b"sys_exec",
+    b"updatexml",
+    b"utl_http.request",
+    b"utl_inaddr.get_host_address",
+    b"xp_cmdshell",
 ];
 
 /// Dual-use functions (math/geometry/JSON helpers that error-based
 /// injection also abuses): only flagged in injection context (after a
 /// logic operator, quote break, stacked `;` or comparison), never bare --
 /// `exp(1)` or `polygon(1,2)` alone is ordinary math/geometry input.
-const DUAL_USE_FUNCS: &[&str] = &[
-    "randomblob",
-    "make_set",
-    "elt",
-    "geometrycollection",
-    "multipoint",
-    "polygon",
-    "linestring",
-    "exp",
-    "name_const",
-    "json_keys",
-    "gtid_subset",
-    "copy",
+const DUAL_USE_FUNCS: &[&[u8]] = &[
+    b"copy",
+    b"elt",
+    b"exp",
+    b"geometrycollection",
+    b"gtid_subset",
+    b"json_keys",
+    b"linestring",
+    b"make_set",
+    b"multipoint",
+    b"name_const",
+    b"polygon",
+    b"randomblob",
 ];
 
-fn dangerous_func(name: &str) -> bool {
+/// Membership in a sorted byte-string table with an inline
+/// lexicographic compare (`slice::binary_search` on `&[u8]` lowers
+/// each comparison to a `memcmp` call, slower than the linear scan
+/// it replaces at these name lengths).
+#[inline]
+fn table_contains(table: &[&[u8]], name: &[u8]) -> bool {
+    // Small tables: linear scan with inline equality (length check
+    // rejects most entries) beats binary search overhead; the large
+    // handler table keeps the binary search.
+    if table.len() <= 32 {
+        return table.iter().any(|probe| {
+            probe.len() == name.len() && {
+                let mut i = 0;
+                while i < name.len() && probe[i] == name[i] {
+                    i += 1;
+                }
+                i == name.len()
+            }
+        });
+    }
+    table
+        .binary_search_by(|probe| {
+            let n = probe.len().min(name.len());
+            let mut i = 0;
+            while i < n {
+                match probe[i].cmp(&name[i]) {
+                    std::cmp::Ordering::Equal => i += 1,
+                    other => return other,
+                }
+            }
+            probe.len().cmp(&name.len())
+        })
+        .is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FuncKind {
+    Dangerous,
+    DualUse,
+}
+
+fn dangerous_func(name: &[u8]) -> Option<FuncKind> {
     // Length gate first: the shortest listed name is "exp" (3) and
     // the longest "utl_inaddr.get_host_address" (27); ordinary
-    // function names outside that range skip both linear scans.
-    (3..=27).contains(&name.len()) && (DANGEROUS_FUNCS.contains(&name) || DUAL_USE_FUNCS.contains(&name))
+    // function names outside that range skip both searches. The
+    // tables are sorted, so membership is a binary search instead of
+    // up to 29 linear comparisons per function token.
+    if !(3..=27).contains(&name.len()) {
+        return None;
+    }
+    if table_contains(DANGEROUS_FUNCS, name) {
+        Some(FuncKind::Dangerous)
+    } else if table_contains(DUAL_USE_FUNCS, name) {
+        Some(FuncKind::DualUse)
+    } else {
+        None
+    }
 }
 
 fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c | 0xa0 | 0)
 }
 
+/// Byte-class tables for the lexer's inner scans: one load and a
+/// predictable branch per byte instead of a chain of range checks.
+const fn byte_table(kind: u8) -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = match kind {
+            // word continuation
+            0 => b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.') || b >= 0x80,
+            // variable-name continuation (no high bytes, unlike words)
+            1 => b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'),
+            // number body
+            _ => b.is_ascii_digit() || b == b'.',
+        };
+        i += 1;
+    }
+    t
+}
+const WORD_BYTE: [bool; 256] = byte_table(0);
+const VAR_BYTE: [bool; 256] = byte_table(1);
+const NUM_BYTE: [bool; 256] = byte_table(2);
+
+/// SWAR search for the first byte equal to `a` or `b` (exact
+/// zero-byte masks, no false positives). The scalar loop this
+/// replaces ran at multiple ns/byte inside long quoted strings and
+/// comments, which are scanned once per quoting context.
+fn find2(s: &[u8], a: u8, b: u8) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let pa = ONES.wrapping_mul(a as u64);
+    let pb = ONES.wrapping_mul(b as u64);
+    let mut i = 0usize;
+    while i + 8 <= s.len() {
+        let Ok(arr) = <[u8; 8]>::try_from(&s[i..i + 8]) else {
+            break;
+        };
+        let x = u64::from_le_bytes(arr);
+        let ya = x ^ pa;
+        let yb = x ^ pb;
+        let mask = (!((ya & LOW7).wrapping_add(LOW7) | ya) | !((yb & LOW7).wrapping_add(LOW7) | yb)) & HIGH;
+        if mask != 0 {
+            return Some(i + (mask.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    s[i..].iter().position(|&c| c == a || c == b).map(|p| i + p)
+}
+
+/// First occurrence of the two-byte pair `a, b` in `s`.
+fn find_pair(s: &[u8], a: u8, b: u8) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(p) = find2(&s[from..], a, a) {
+        let p = from + p;
+        if s.get(p + 1) == Some(&b) {
+            return Some(p);
+        }
+        from = p + 1;
+    }
+    None
+}
+
 /// Finds the end of a quoted string starting after the opening quote at `i`.
 /// Returns (index of closing quote or None if unterminated).
 fn close_quote(s: &[u8], mut i: usize, q: u8) -> Result<Option<usize>, crate::budget::Timeout> {
-    let mut ticker = crate::budget::Ticker::new(8192);
+    // Budget checked per 8 KiB chunk scanned, as the former per-byte
+    // ticker did (it fired every 8192 bytes).
+    let mut checked_to = i;
     while i < s.len() {
-        ticker.tick()?;
-        let c = s[i];
-        if c == b'\\' {
-            i += 2;
+        if i >= checked_to + 8192 {
+            crate::budget::check()?;
+            checked_to = i;
+        }
+        let end = (checked_to + 8192).min(s.len());
+        let Some(p) = find2(&s[i..end], q, b'\\') else {
+            if end == s.len() {
+                return Ok(None);
+            }
+            i = end;
+            continue;
+        };
+        let p = i + p;
+        if s[p] == b'\\' {
+            i = p + 2;
             continue;
         }
-        if c == q {
-            if s.get(i + 1) == Some(&q) {
-                i += 2;
-                continue;
-            }
-            return Ok(Some(i));
+        if s.get(p + 1) == Some(&q) {
+            i = p + 2;
+            continue;
         }
-        i += 1;
+        return Ok(Some(p));
     }
     Ok(None)
 }
@@ -266,7 +668,7 @@ fn lex(s: &[u8], start: usize, ctx: Option<u8>) -> Result<Option<Lexed>, crate::
                         i += 1;
                     }
                 } else {
-                    while i < n && (s[i].is_ascii_digit() || s[i] == b'.') {
+                    while i < n && NUM_BYTE[s[i] as usize] {
                         i += 1;
                     }
                     if i < n && (s[i] == b'e' || s[i] == b'E') {
@@ -309,7 +711,7 @@ fn lex(s: &[u8], start: usize, ctx: Option<u8>) -> Result<Option<Lexed>, crate::
                 if s.get(i) == Some(&b'@') {
                     i += 1;
                 }
-                while i < n && (s[i].is_ascii_alphanumeric() || s[i] == b'_' || s[i] == b'.' || s[i] == b'$') {
+                while i < n && VAR_BYTE[s[i] as usize] {
                     i += 1;
                 }
                 Tok {
@@ -331,14 +733,14 @@ fn lex(s: &[u8], start: usize, ctx: Option<u8>) -> Result<Option<Lexed>, crate::
                     continue;
                 }
                 let body_start = i + 2;
-                let body_end = match s[body_start..].windows(2).position(|w| w == b"*/") {
+                let body_end = match find_pair(&s[body_start..], b'*', b'/') {
                     Some(p) => body_start + p,
                     None => n,
                 };
                 // A second `/*` inside the body is a nested (PostgreSQL
                 // style) comment opener; mark it for the checker.
-                let nested =
-                    s[body_start..body_end].windows(2).any(|w| w == b"/*") || s[body_start..body_end].ends_with(b"/");
+                let nested = find_pair(&s[body_start..body_end], b'/', b'*').is_some()
+                    || s[body_start..body_end].ends_with(b"/");
                 i = if body_end < n { body_end + 2 } else { n };
                 Tok {
                     t: T::Comment,
@@ -362,7 +764,7 @@ fn lex(s: &[u8], start: usize, ctx: Option<u8>) -> Result<Option<Lexed>, crate::
             // minus-minus-one, not a comment swallowing the payload,
             // and `foo'--'bar'` is arithmetic, not truncation.
             b'-' if s.get(i + 1) == Some(&b'-') && s.get(i + 2).map_or(true, |x| is_ws(*x)) => {
-                i = s[i..].iter().position(|&x| x == b'\n').map_or(n, |p| i + p + 1);
+                i = find2(&s[i..], b'\n', b'\n').map_or(n, |p| i + p + 1);
                 Tok {
                     t: T::Comment,
                     text: Word::new(b"--"),
@@ -370,7 +772,7 @@ fn lex(s: &[u8], start: usize, ctx: Option<u8>) -> Result<Option<Lexed>, crate::
             }
             b'#' => {
                 let spaced = s.get(i + 1).is_some_and(|x| is_ws(*x));
-                i = s[i..].iter().position(|&x| x == b'\n').map_or(n, |p| i + p + 1);
+                i = find2(&s[i..], b'\n', b'\n').map_or(n, |p| i + p + 1);
                 Tok {
                     t: T::Comment,
                     text: Word::new(if spaced { b"# " } else { b"#" }),
@@ -420,19 +822,19 @@ fn lex(s: &[u8], start: usize, ctx: Option<u8>) -> Result<Option<Lexed>, crate::
             }
             c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80 => {
                 let st = i;
-                while i < n && (s[i].is_ascii_alphanumeric() || matches!(s[i], b'_' | b'$' | b'.') || s[i] >= 0x80) {
+                while i < n && WORD_BYTE[s[i] as usize] {
                     i += 1;
                 }
                 let wd = Word::new(&s[i.min(st)..i]);
-                let w = wd.as_str();
+                let w = wd.as_bytes();
                 // Charset introducers and typed literals are one string
                 // token: `_utf8mb4''`, `_binary'x'`, `N'x'`, `X'31'`,
                 // `E'x'`, and Oracle q-quotes `q'!x!'` / `nq'[x]'`.
                 // Without this, `' OR NOT _utf8mb4''#` reads as a name
                 // next to a string and no signature fires.
-                let introducer = (w.len() > 1 && w.starts_with('_')) || matches!(w, "n" | "x" | "b" | "e");
-                if s.get(i) == Some(&b'\'') && (introducer || matches!(w, "q" | "nq")) {
-                    if matches!(w, "q" | "nq") {
+                let introducer = (w.len() > 1 && w.starts_with(b"_")) || matches!(w, b"n" | b"x" | b"b" | b"e");
+                if s.get(i) == Some(&b'\'') && (introducer || matches!(w, b"q" | b"nq")) {
+                    if matches!(w, b"q" | b"nq") {
                         if let Some(&d) = s.get(i + 1) {
                             let close = match d {
                                 b'[' => b']',
@@ -467,10 +869,10 @@ fn lex(s: &[u8], start: usize, ctx: Option<u8>) -> Result<Option<Lexed>, crate::
                 while j < n && is_ws(s[j]) {
                     j += 1;
                 }
-                if s.get(j) == Some(&b'(') && matches!(t, T::Name | T::Stmt | T::Kw) && w != "in" && w != "values" {
+                if s.get(j) == Some(&b'(') && matches!(t, T::Name | T::Stmt | T::Kw) && w != b"in" && w != b"values" {
                     t = T::Func;
                 }
-                if (w == "order" || w == "group") && s.len() >= j + 2 && s[j..j + 2].eq_ignore_ascii_case(b"by") {
+                if (w == b"order" || w == b"group") && s.len() >= j + 2 && s[j..j + 2].eq_ignore_ascii_case(b"by") {
                     t = T::OrderBy;
                     i = j + 2;
                 }
@@ -572,8 +974,16 @@ pub fn try_detect(input: &[u8]) -> Result<Option<&'static str>, crate::budget::T
             exec_bare |= l.exec_bare;
             let is_final = l.next.is_none();
             let quoted = if first { ctx.map(|q| (q, l.ctx_break)) } else { None };
-            let mut toks = std::mem::take(&mut overlap);
-            toks.extend(l.toks);
+            // Move the lexed window instead of copying every token
+            // into the overlap buffer (the common first-window case
+            // has no overlap at all).
+            let mut toks = if overlap.is_empty() {
+                l.toks
+            } else {
+                let mut t = std::mem::take(&mut overlap);
+                t.extend(l.toks);
+                t
+            };
             if let Some(r) = check(&toks, exec_comment, exec_bare, quoted, first, is_final) {
                 return Ok(Some(r));
             }
@@ -605,58 +1015,85 @@ fn check(
     initial: bool,
     is_final: bool,
 ) -> Option<&'static str> {
-    // Comments are transparent for structure (except where a signature needs them).
-    let t: Vec<&Tok> = all.iter().filter(|x| x.t != T::Comment).collect();
-    let ty = |i: usize| t.get(i).map(|x| x.t);
-    let txt = |i: usize| t.get(i).map_or("", |x| x.text.as_str());
-
-    if exec_comment
-        && (exec_bare
-            || t.iter()
-                .any(|x| matches!(x.t, T::Select | T::Union | T::Logic | T::Stmt | T::Func)))
-    {
-        return Some("mysql-executable-comment");
-    }
-    // Nested comment in numeric/SQL context (`1 /* /* */ */ 2`): the
-    // PostgreSQL nesting structure itself is the fingerprint. In prose
-    // (`see /* /* */ */ example`) it stays benign, unlike libinjection.
+    // Comments are transparent for structure (except where a signature
+    // needs them). One pass collects the facts the early signatures
+    // need, instead of separate scans for each; the return priority
+    // below is unchanged. With no comments (the common case) the
+    // checker works on the token slice directly -- no filtered-view
+    // allocation and no pointer chasing; with comments it clones the
+    // non-comment tokens once.
+    let mut has_comment = false;
+    let mut has_logic = false;
+    let mut exec_any = false;
+    let mut nested_comment = false;
+    let mut logic_not_string_comment = false;
+    // Previous three tokens, for the logic+NOT+string+comment window.
+    let mut prev: [(T, bool); 3] = [(T::Other, false); 3];
     for (idx, x) in all.iter().enumerate() {
-        if x.t == T::Comment && x.text.as_str() == "/*n" {
-            let prev = idx.checked_sub(1).and_then(|k| all.get(k)).map(|y| y.t);
-            let next = all.get(idx + 1).map(|y| y.t);
-            if matches!(prev, Some(T::Num | T::Select | T::Union | T::Logic | T::Str))
-                || matches!(next, Some(T::Num | T::Select | T::Union))
-            {
-                return Some("nested-comment");
+        if x.t == T::Comment {
+            has_comment = true;
+            // Nested comment in numeric/SQL context (`1 /* /* */ */ 2`):
+            // the PostgreSQL nesting structure itself is the
+            // fingerprint. In prose (`see /* /* */ */ example`) it
+            // stays benign, unlike libinjection.
+            if x.text.as_bytes() == b"/*n" {
+                let p = idx.checked_sub(1).and_then(|k| all.get(k)).map(|y| y.t);
+                let next = all.get(idx + 1).map(|y| y.t);
+                if matches!(p, Some(T::Num | T::Select | T::Union | T::Logic | T::Str))
+                    || matches!(next, Some(T::Num | T::Select | T::Union))
+                {
+                    nested_comment = true;
+                }
+            }
+            // `OR NOT _utf8mb4''#`: logic + NOT + string + comment
+            // truncation. Without the comment (`' or not 'x'`) the
+            // oracle reads it benign.
+            if prev[0].0 == T::Logic && prev[1].0 == T::Op && prev[1].1 && prev[2].0 == T::Str {
+                logic_not_string_comment = true;
+            }
+        } else {
+            if x.t == T::Logic {
+                has_logic = true;
+            }
+            if matches!(x.t, T::Select | T::Union | T::Logic | T::Stmt | T::Func) {
+                exec_any = true;
             }
         }
+        prev = [prev[1], prev[2], (x.t, x.t == T::Op && x.text.as_bytes() == b"not")];
     }
-    // `OR NOT _utf8mb4''#`: logic + NOT + string + comment truncation.
-    // Without the comment (`' or not 'x'`) the oracle reads it benign.
-    for w in all.windows(4) {
-        if w[0].t == T::Logic
-            && w[1].t == T::Op
-            && w[1].text.as_str() == "not"
-            && w[2].t == T::Str
-            && w[3].t == T::Comment
-        {
-            return Some("logic-not-string-comment");
-        }
+    let filtered: Vec<Tok>;
+    let t: &[Tok] = if has_comment {
+        filtered = all.iter().filter(|x| x.t != T::Comment).cloned().collect();
+        &filtered
+    } else {
+        all
+    };
+    let ty = |i: usize| t.get(i).map(|x| x.t);
+    let txt = |i: usize| -> &[u8] { t.get(i).map_or(b"", |x| x.text.as_bytes()) };
+
+    if exec_comment && (exec_bare || exec_any) {
+        return Some("mysql-executable-comment");
+    }
+    if nested_comment {
+        return Some("nested-comment");
+    }
+    if logic_not_string_comment {
+        return Some("logic-not-string-comment");
     }
     // `1--name`: minus-minus-name at the start is the numeric comment
     // truncation fingerprint (`1--sp_password`), not arithmetic.
     if initial
         && ty(0) == Some(T::Num)
-        && txt(1) == "-"
-        && txt(2) == "-"
+        && txt(1) == b"-"
+        && txt(2) == b"-"
         && (ty(3) == Some(T::Name)
             // `1--000...0 sp_password`: padding digits then a stored
             // procedure name (MSSQL comment-truncation padding).
             || (ty(3) == Some(T::Num)
                 && ty(4) == Some(T::Name)
                 && (txt(3).len() >= 8
-                    || txt(4).starts_with("sp_")
-                    || txt(4).starts_with("xp_"))))
+                    || txt(4).starts_with(b"sp_")
+                    || txt(4).starts_with(b"xp_"))))
     {
         return Some("numeric-dashdash");
     }
@@ -667,7 +1104,7 @@ fn check(
     // libinjection.
     if initial
         && ty(0) == Some(T::Var)
-        && matches!(txt(1), "mod" | "div")
+        && matches!(txt(1), b"mod" | b"div")
         && ty(2) == Some(T::LParen)
         && matches!(ty(3), Some(T::Num | T::Var))
         && ty(4) == Some(T::RParen)
@@ -685,11 +1122,11 @@ fn check(
             k += 1;
         }
         if k >= 3
-            && matches!(txt(k), "+" | "-" | "*" | "/" | "%")
+            && matches!(txt(k), b"+" | b"-" | b"*" | b"/" | b"%")
             && ty(k + 1) == Some(T::Num)
             && (matches!(ty(k + 2), Some(T::Semi))
                 || (is_final && ty(k + 2).is_none())
-                || t.get(k + 2).is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_str())))
+                || t.get(k + 2).is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_bytes())))
         {
             return Some("excess-rparen-arith");
         }
@@ -698,7 +1135,7 @@ fn check(
         match t[i].t {
             T::Union => {
                 let mut j = i + 1;
-                while matches!(ty(j), Some(T::LParen)) || matches!(txt(j), "all" | "distinct") {
+                while matches!(ty(j), Some(T::LParen)) || matches!(txt(j), b"all" | b"distinct") {
                     j += 1;
                 }
                 // Bare "word 24 union all select ..." in a path is prose
@@ -719,7 +1156,7 @@ fn check(
                                 T::Str | T::Semi | T::Comma | T::LParen | T::RParen | T::Logic
                             )
                             // "x=1 UNION .." but not a path segment "/24 union .."
-                            || (t[i - 2].t == T::Op && t[i - 2].text.as_str() != "/")));
+                            || (t[i - 2].t == T::Op && t[i - 2].text.as_bytes() != b"/")));
                 // Weak contexts (comma, punctuation, a non-leading number,
                 // EXCEPT/INTERSECT) also need a structural SELECT, so
                 // "a, union select committee" stays prose while
@@ -729,41 +1166,42 @@ fn check(
                 // context, not punctuation prose: the empty `` `` ``
                 // names have no benign reading before UNION SELECT.
                 let odbc_escape = i > 0
-                    && txt(i - 1) == "}"
+                    && txt(i - 1) == b"}"
                     && t[i.saturating_sub(10)..i]
                         .iter()
-                        .any(|x| x.t == T::Name && x.text.as_str() == "`");
+                        .any(|x| x.t == T::Name && x.text.as_bytes() == b"`");
                 let weak = !odbc_escape
-                    && (matches!(txt(i), "except" | "intersect")
+                    && (matches!(txt(i), b"except" | b"intersect")
                         || matches!(prev, Some(T::Comma) | Some(T::Other))
                         || (prev == Some(T::Num) && i > 2));
-                if ctx_ok && ty(j) == Some(T::Select) && (!weak || select_structural(&t, j)) {
+                if ctx_ok && ty(j) == Some(T::Select) && (!weak || select_structural(t, j)) {
                     return Some("union-select");
                 }
                 // "/**/2 union all/..." comment-led union without SELECT.
-                if (exec_comment || all.iter().any(|x| x.t == T::Comment)) && i > 0 && t[i - 1].t == T::Num {
+                if (exec_comment || has_comment) && i > 0 && t[i - 1].t == T::Num {
                     return Some("comment-union");
                 }
             }
             T::Semi => {
-                if stmt_valid(&t, i + 1) {
+                if stmt_valid(t, i + 1) {
                     return Some("stacked-query");
                 }
             }
-            T::Func if txt(i) == "exists" => {
-                if ty(i + 1) == Some(T::LParen) && ty(i + 2) == Some(T::Select) {
+            T::Func => {
+                if txt(i) == b"exists" && ty(i + 1) == Some(T::LParen) && ty(i + 2) == Some(T::Select) {
                     return Some("exists-select");
                 }
-            }
-            T::Func if dangerous_func(t[i].text.as_str()) => {
-                let prev_ok = if DUAL_USE_FUNCS.contains(&t[i].text.as_str()) {
+                let Some(kind) = dangerous_func(t[i].text.as_bytes()) else {
+                    continue;
+                };
+                let prev_ok = if kind == FuncKind::DualUse {
                     // dual-use: injection context only, never bare/nested
                     i > 0
                         && (matches!(t[i - 1].t, T::Logic | T::Str | T::Semi)
                             || (t[i - 1].t == T::Op
                                 && matches!(
-                                    t[i - 1].text.as_str(),
-                                    "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "<=>"
+                                    t[i - 1].text.as_bytes(),
+                                    b"=" | b"<" | b">" | b"<=" | b">=" | b"<>" | b"!=" | b"<=>"
                                 )))
                 } else {
                     i == 0
@@ -771,21 +1209,21 @@ fn check(
                             t[i - 1].t,
                             T::Logic | T::Op | T::Comma | T::LParen | T::Select | T::Semi | T::Str | T::Num
                         )
-                        || matches!(t[i - 1].text.as_str(), "then" | "else" | "when")
+                        || matches!(t[i - 1].text.as_bytes(), b"then" | b"else" | b"when")
                 };
                 if prev_ok {
                     return Some("dangerous-function");
                 }
             }
-            T::Waitfor if matches!(txt(i + 1), "delay" | "time") => {
+            T::Waitfor if matches!(txt(i + 1), b"delay" | b"time") => {
                 let j = if ty(i + 2) == Some(T::LParen) { i + 3 } else { i + 2 };
                 if matches!(ty(j), Some(T::Str) | Some(T::Num)) {
                     return Some("waitfor-delay");
                 }
             }
-            T::Into if matches!(txt(i + 1), "outfile" | "dumpfile") => return Some("into-outfile"),
+            T::Into if matches!(txt(i + 1), b"outfile" | b"dumpfile") => return Some("into-outfile"),
             T::Select => {
-                if select_from(&t, i) {
+                if select_from(t, i) {
                     return Some("select-from");
                 }
                 // Subquery: `(SELECT 1)`, `1 LIKE (SELECT user())`,
@@ -794,15 +1232,15 @@ fn check(
                 // parenthesis is the injection context a bare
                 // `select user()` lacks.
                 let mut p = i;
-                while p > 0 && t[p - 1].t == T::Op && matches!(txt(p - 1), "-" | "+" | "~") {
+                while p > 0 && t[p - 1].t == T::Op && matches!(txt(p - 1), b"-" | b"+" | b"~") {
                     p -= 1;
                 }
                 if p > 0
                     && t[p - 1].t == T::LParen
-                    && (select_structural(&t, i)
-                        || select_from_inner(&t, i, false)
+                    && (select_structural(t, i)
+                        || select_from_inner(t, i, false)
                         // `(SELECT -1)`, `(SELECT +user())`
-                        || (matches!(txt(i + 1), "-" | "+")
+                        || (matches!(txt(i + 1), b"-" | b"+")
                             && matches!(ty(i + 2), Some(T::Num | T::Str | T::Func | T::Var))))
                 {
                     return Some("subquery-select");
@@ -813,21 +1251,21 @@ fn check(
                 // leading position).
                 if i == 0 || t[i - 1].t == T::Semi {
                     let mut j = i + 1;
-                    while matches!(txt(j), "-" | "+") {
+                    while matches!(txt(j), b"-" | b"+") {
                         j += 1;
                     }
                     let info_func = ty(j) == Some(T::Func)
                         && matches!(
                             txt(j),
-                            "user"
-                                | "version"
-                                | "database"
-                                | "password"
-                                | "current_user"
-                                | "session_user"
-                                | "system_user"
-                                | "schema"
-                                | "serverproperty"
+                            b"user"
+                                | b"version"
+                                | b"database"
+                                | b"password"
+                                | b"current_user"
+                                | b"session_user"
+                                | b"system_user"
+                                | b"schema"
+                                | b"serverproperty"
                         );
                     if (ty(j) == Some(T::Num) && matches!(ty(j + 1), Some(T::Semi | T::RParen)))
                         || (info_func
@@ -843,7 +1281,7 @@ fn check(
                         || (ty(j) == Some(T::Var) && ty(j + 1) == Some(T::Str))
                         || (ty(j) == Some(T::Var)
                             && ty(j + 1) == Some(T::Name)
-                            && txt(j + 1).starts_with('`')
+                            && txt(j + 1).starts_with(b"`")
                             && matches!(ty(j + 2), None | Some(T::Semi | T::RParen)))
                         // Leading `SELECT IF(...)` / `SELECT IIF(...)`
                         // is the conditional-extraction fragment; it
@@ -853,7 +1291,7 @@ fn check(
                         || (initial
                             && i == 0
                             && ty(j) == Some(T::Func)
-                            && matches!(txt(j), "if" | "iif")
+                            && matches!(txt(j), b"if" | b"iif")
                             && ty(j + 1) == Some(T::LParen)
                             && matches!(t.last().map(|x| x.t), Some(T::RParen | T::Semi)))
                     {
@@ -872,18 +1310,18 @@ fn check(
                                 T::Num | T::Str | T::Var | T::Func | T::LParen | T::RParen | T::Comma | T::Op
                             ) || (x.t == T::Kw
                                 && matches!(
-                                    x.text.as_str(),
-                                    "binary"
-                                        | "case"
-                                        | "when"
-                                        | "then"
-                                        | "else"
-                                        | "end"
-                                        | "true"
-                                        | "false"
-                                        | "null"
-                                        | "distinct"
-                                        | "all"
+                                    x.text.as_bytes(),
+                                    b"binary"
+                                        | b"case"
+                                        | b"when"
+                                        | b"then"
+                                        | b"else"
+                                        | b"end"
+                                        | b"true"
+                                        | b"false"
+                                        | b"null"
+                                        | b"distinct"
+                                        | b"all"
                                 ))
                         });
                         let operand = body.iter().any(|x| matches!(x.t, T::Num | T::Str | T::Var | T::Func));
@@ -897,7 +1335,7 @@ fn check(
                     }
                 }
             }
-            T::Kw if txt(i) == "limit" => {
+            T::Kw if txt(i) == b"limit" => {
                 // `1 LIMIT 1`, `1) LIMIT 1`: numeric context only, so
                 // "top 10 limit 5 results" stays prose.
                 let prev_ok = i > 0
@@ -907,19 +1345,19 @@ fn check(
                     return Some("numeric-limit");
                 }
             }
-            T::Logic if i > 0 && tautology(&t, i) => {
+            T::Logic if i > 0 && tautology(t, i) => {
                 return Some("boolean-injection");
             }
-            T::Kw if txt(i) == "case" && case_when(&t, i) => {
+            T::Kw if txt(i) == b"case" && case_when(t, i) => {
                 return Some("case-when");
             }
-            T::Kw if txt(i) == "having" && having_cmp(&t, i) => {
+            T::Kw if txt(i) == b"having" && having_cmp(t, i) => {
                 return Some("having-comparison");
             }
-            T::Op if txt(i) == "not" && not_in_like(&t, i) => {
+            T::Op if txt(i) == b"not" && not_in_like(t, i) => {
                 return Some("not-in-like");
             }
-            T::Op if matches!(txt(i), "div" | "mod") && div_mod_cmp(&t, i) => {
+            T::Op if matches!(txt(i), b"div" | b"mod") && div_mod_cmp(t, i) => {
                 return Some("div-mod-comparison");
             }
             _ => {}
@@ -928,7 +1366,7 @@ fn check(
     // Reversed tautology: "1 = 1 OR 1" (comparison before the logic op).
     // Left operand restricted to number/string so prose like
     // "price = 10 or 20" stays benign.
-    for i in 3..t.len() {
+    for i in if has_logic { 3..t.len() } else { 3..3 } {
         if t[i].t != T::Logic
             || !matches!(t[i - 1].t, T::Num | T::Str)
             || !matches!(ty(i + 1), Some(T::Num) | Some(T::Str))
@@ -938,13 +1376,13 @@ fn check(
         // Allow a unary minus/plus chain between comparison and its
         // right operand: `1' == --1 OR 1` (`--1` is not a comment).
         let mut j = i - 2;
-        while j > 0 && t[j].t == T::Op && matches!(t[j].text.as_str(), "-" | "+") {
+        while j > 0 && t[j].t == T::Op && matches!(t[j].text.as_bytes(), b"-" | b"+") {
             j -= 1;
         }
         if t[j].t == T::Op
             && matches!(
-                t[j].text.as_str(),
-                "=" | "==" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "<=>"
+                t[j].text.as_bytes(),
+                b"=" | b"==" | b"<" | b">" | b"<=" | b">=" | b"<>" | b"!=" | b"<=>"
             )
             && j > 0
             && matches!(t[j - 1].t, T::Num | T::Str)
@@ -970,19 +1408,19 @@ fn check(
             && !(all[..all.len() - 1]
                 .iter()
                 .any(|x| matches!(x.t, T::LParen | T::RParen))
-                && all.last().is_some_and(|x| x.text.as_str().starts_with('#'))))
+                && all.last().is_some_and(|x| x.text.as_bytes().starts_with(b"#"))))
             || (all.len() <= 20
                 && all[..all.len() - 1]
                     .iter()
                     .any(|x| matches!(x.t, T::LParen | T::RParen))
                 && matches!(
-                    all.last().map(|x| x.text.as_str()),
-                    Some("--") | Some("/*") | Some("/*n")
+                    all.last().map(|x| x.text.as_bytes()),
+                    Some(b"--") | Some(b"/*") | Some(b"/*n")
                 )))
         // `1# blah blah` is a list marker in prose (libinjection's
         // documented FP); `1#`, `1#blah` and quote-context `#` keep
         // flagging as truncation.
-        && !(all.len() == 2 && all[1].text.as_str() == "# ")
+        && !(all.len() == 2 && all[1].text.as_bytes() == b"# ")
     {
         return Some("numeric-comment-truncation");
     }
@@ -995,7 +1433,7 @@ fn check(
         && all.len() == 2
         && all[0].t == T::Name
         && all[1].t == T::Comment
-        && all[1].text.as_str().starts_with("/*")
+        && all[1].text.as_bytes().starts_with(b"/*")
     {
         return Some("name-comment-truncation");
     }
@@ -1006,7 +1444,7 @@ fn check(
             k += 1;
         }
         // `admin'--name`: minus-minus-name after a quote break.
-        if txt(k) == "-" && txt(k + 1) == "-" && ty(k + 2) == Some(T::Name) {
+        if txt(k) == b"-" && txt(k + 1) == b"-" && ty(k + 2) == Some(T::Name) {
             return Some("quote-dashdash");
         }
         match ty(k) {
@@ -1031,44 +1469,45 @@ fn check(
                         | Some(T::LParen)
                         | Some(T::Select)
                         | Some(T::Name)
-                ) || (next == Some(T::Kw) && matches!(txt(k + 1), "true" | "false" | "case" | "exists"));
+                ) || (next == Some(T::Kw)
+                    && matches!(txt(k + 1), b"true" | b"false" | b"case" | b"exists"));
                 let cmp_or_logic = t[k].t == T::Logic
                     || matches!(
                         op,
-                        "=" | "<"
-                            | ">"
-                            | "<="
-                            | ">="
-                            | "<>"
-                            | "!="
-                            | "||"
-                            | "|"
-                            | "^"
-                            | "&"
-                            | "like"
-                            | "rlike"
-                            | "regexp"
-                            | "+"
-                            | "-"
-                            | "*"
-                            | "div"
-                            | "mod"
-                            | "<=>"
-                            | "between"
-                            | "is"
-                            | "in"
-                            | "not"
-                            | "sounds"
+                        b"=" | b"<"
+                            | b">"
+                            | b"<="
+                            | b">="
+                            | b"<>"
+                            | b"!="
+                            | b"||"
+                            | b"|"
+                            | b"^"
+                            | b"&"
+                            | b"like"
+                            | b"rlike"
+                            | b"regexp"
+                            | b"+"
+                            | b"-"
+                            | b"*"
+                            | b"div"
+                            | b"mod"
+                            | b"<=>"
+                            | b"between"
+                            | b"is"
+                            | b"in"
+                            | b"not"
+                            | b"sounds"
                     );
                 if operand && cmp_or_logic {
                     // Arithmetic after a quote break with a plain
                     // operand is prose/concatenation (`foo' + 1`,
                     // `foo' - 'bar'`, `1' + 1 = 2`); a function,
                     // subquery or variable operand still flags.
-                    let arith = matches!(op, "+" | "-" | "*" | "/" | "%" | "div" | "mod");
+                    let arith = matches!(op, b"+" | b"-" | b"*" | b"/" | b"%" | b"div" | b"mod");
                     if arith && matches!(next, Some(T::Num | T::Str | T::Name)) {
                         // prose arithmetic
-                    } else if next == Some(T::Name) && t[k].t == T::Op && op != "=" && op != "|" {
+                    } else if next == Some(T::Name) && t[k].t == T::Op && op != b"=" && op != b"|" {
                         // e.g. "o'reilly - books": a name after arithmetic is prose
                     } else if next == Some(T::Name)
                         && t[k].t == T::Logic
@@ -1077,7 +1516,7 @@ fn check(
                         // "' and some more words"
                     } else if t[k].t == T::Logic
                         && matches!(next, Some(T::Num | T::Str))
-                        && !logic_operand_flags(&t, k, qchar, break_pos)
+                        && !logic_operand_flags(t, k, qchar, break_pos)
                     {
                         // `foo" OR "BAR"`, `5" or 6" screen`: a plain
                         // operand with no comparison after it, in a
@@ -1088,12 +1527,12 @@ fn check(
                     }
                 }
             }
-            Some(T::OrderBy) if order_by_operand(&t, k) => return Some("quote-break-order-by"),
-            Some(T::Kw) if matches!(txt(k), "having" | "limit" | "procedure") => return Some("quote-break-keyword"),
+            Some(T::OrderBy) if order_by_operand(t, k) => return Some("quote-break-order-by"),
+            Some(T::Kw) if matches!(txt(k), b"having" | b"limit" | b"procedure") => return Some("quote-break-keyword"),
             Some(T::Semi) => return Some("quote-break-statement"),
             Some(T::Union) => {
                 let mut j = k + 1;
-                while matches!(ty(j), Some(T::LParen)) || matches!(txt(j), "all" | "distinct") {
+                while matches!(ty(j), Some(T::LParen)) || matches!(txt(j), b"all" | b"distinct") {
                     j += 1;
                 }
                 if ty(j) == Some(T::Select) {
@@ -1110,7 +1549,7 @@ fn check(
             while ty(k) == Some(T::RParen) {
                 k += 1;
             }
-            if ty(k) == Some(T::OrderBy) && order_by_operand(&t, k) {
+            if ty(k) == Some(T::OrderBy) && order_by_operand(t, k) {
                 return Some("numeric-order-by");
             }
         }
@@ -1118,78 +1557,78 @@ fn check(
     None
 }
 
-fn stmt_valid(t: &[&Tok], i: usize) -> bool {
+fn stmt_valid(t: &[Tok], i: usize) -> bool {
     let Some(s) = t.get(i) else { return false };
     // Trim the backtick-identifier marker: `DROP \`table\`` names the
     // same identifier as `DROP table`.
     let nx = |k: usize| {
         t.get(i + k)
-            .map(|x| (x.t, x.text.as_str().strip_prefix('`').unwrap_or(x.text.as_str())))
+            .map(|x| (x.t, x.text.as_bytes().strip_prefix(b"`").unwrap_or(x.text.as_bytes())))
     };
-    match (s.t, s.text.as_str()) {
+    match (s.t, s.text.as_bytes()) {
         (T::Select, _) => matches!(
             nx(1).map(|x| x.0),
             Some(T::Num) | Some(T::Func) | Some(T::Var) | Some(T::Str) | Some(T::Op) | Some(T::Name)
         ),
-        (T::Stmt, "drop") | (T::Stmt, "create") | (T::Stmt, "alter") | (T::Stmt, "truncate") => matches!(
+        (T::Stmt, b"drop") | (T::Stmt, b"create") | (T::Stmt, b"alter") | (T::Stmt, b"truncate") => matches!(
             nx(1).map(|x| x.1),
-            Some("table")
-                | Some("database")
-                | Some("schema")
-                | Some("view")
-                | Some("procedure")
-                | Some("function")
-                | Some("user")
-                | Some("index")
-                | Some("trigger")
-                | Some("login")
+            Some(b"table")
+                | Some(b"database")
+                | Some(b"schema")
+                | Some(b"view")
+                | Some(b"procedure")
+                | Some(b"function")
+                | Some(b"user")
+                | Some(b"index")
+                | Some(b"trigger")
+                | Some(b"login")
         ),
-        (T::Stmt, "delete") => nx(1).map(|x| x.0) == Some(T::From),
-        (T::Stmt, "insert") => nx(1).map(|x| x.0) == Some(T::Into),
-        (T::Stmt, "update") => nx(1).map(|x| x.0) == Some(T::Name) && nx(2).map(|x| x.1) == Some("set"),
+        (T::Stmt, b"delete") => nx(1).map(|x| x.0) == Some(T::From),
+        (T::Stmt, b"insert") => nx(1).map(|x| x.0) == Some(T::Into),
+        (T::Stmt, b"update") => nx(1).map(|x| x.0) == Some(T::Name) && nx(2).map(|x| x.1) == Some(b"set"),
         // EXEC needs a complement that reads as a procedure call, not a
         // prose noun: "hello; exec summary" is benign, "exec xp_cmdshell
         // 'dir'", "exec sp_help", "exec myproc @a=1" are stacked queries.
-        (T::Stmt, "exec") | (T::Stmt, "execute") => match nx(1) {
+        (T::Stmt, b"exec") | (T::Stmt, b"execute") => match nx(1) {
             Some((T::Var | T::Str | T::Func | T::LParen, _)) => true,
             Some((T::Name, name)) => {
-                name.starts_with("xp_")
-                    || name.starts_with("sp_")
-                    || name.contains('.')
+                name.starts_with(b"xp_")
+                    || name.starts_with(b"sp_")
+                    || name.contains(&b'.')
                     || matches!(
                         nx(2).map(|x| x.0),
                         Some(T::Str) | Some(T::Num) | Some(T::Var) | Some(T::LParen) | Some(T::Comma)
                     )
-                    || nx(2).map(|x| x.1) == Some("=")
+                    || nx(2).map(|x| x.1) == Some(b"=")
             }
             _ => false,
         },
-        (T::Stmt, "declare") => nx(1).map(|x| x.0) == Some(T::Var),
+        (T::Stmt, b"declare") => nx(1).map(|x| x.0) == Some(T::Var),
         // Bare "; shutdown" is as much prose as a stacked query; require
         // its complement ("shutdown WITH NOWAIT", "shutdown;").
-        (T::Stmt, "shutdown") => matches!(nx(1).map(|x| x.1), Some("with")) || nx(1).map(|x| x.0) == Some(T::Semi),
-        (T::Stmt, "grant") | (T::Stmt, "revoke") => matches!(
+        (T::Stmt, b"shutdown") => matches!(nx(1).map(|x| x.1), Some(b"with")) || nx(1).map(|x| x.0) == Some(T::Semi),
+        (T::Stmt, b"grant") | (T::Stmt, b"revoke") => matches!(
             nx(1).map(|x| x.1),
-            Some("all") | Some("select") | Some("insert") | Some("update") | Some("delete") | Some("execute")
+            Some(b"all") | Some(b"select") | Some(b"insert") | Some(b"update") | Some(b"delete") | Some(b"execute")
         ),
         (T::Waitfor, _) => true,
-        (T::Func, name) => dangerous_func(name),
+        (T::Func, name) => dangerous_func(name).is_some(),
         _ => false,
     }
 }
 
-fn select_from(t: &[&Tok], i: usize) -> bool {
+fn select_from(t: &[Tok], i: usize) -> bool {
     select_from_inner(t, i, true)
 }
 
-fn select_from_inner(t: &[&Tok], i: usize, need_structural: bool) -> bool {
+fn select_from_inner(t: &[Tok], i: usize, need_structural: bool) -> bool {
     let mut structural = false;
     let mut j = i + 1;
     while j < t.len() && j < i + 64 {
         match t[j].t {
             T::From => break,
             T::Comma | T::Func | T::Num | T::Str | T::Var => structural = true,
-            T::Op if t[j].text.as_str() == "*" => structural = true,
+            T::Op if t[j].text.as_bytes() == b"*" => structural = true,
             T::Semi | T::Union => return false,
             _ => {}
         }
@@ -1218,11 +1657,11 @@ fn select_from_inner(t: &[&Tok], i: usize, need_structural: bool) -> bool {
 }
 
 /// ORDER/GROUP BY operand, allowing a unary minus (`1 ORDER BY -3`).
-fn order_by_operand(t: &[&Tok], k: usize) -> bool {
+fn order_by_operand(t: &[Tok], k: usize) -> bool {
     let ty = |i: usize| t.get(i).map(|x| x.t);
     matches!(ty(k + 1), Some(T::Num | T::Name | T::Func))
         || (ty(k + 1) == Some(T::LParen) && matches!(ty(k + 2), Some(T::Num | T::Name | T::Func | T::Select)))
-        || (t.get(k + 1).is_some_and(|x| x.t == T::Op && x.text.as_str() == "-")
+        || (t.get(k + 1).is_some_and(|x| x.t == T::Op && x.text.as_bytes() == b"-")
             && (matches!(ty(k + 2), Some(T::Num | T::Name | T::Func))
                 || (ty(k + 2) == Some(T::LParen) && matches!(ty(k + 3), Some(T::Num | T::Name | T::Func)))))
 }
@@ -1233,13 +1672,13 @@ fn order_by_operand(t: &[&Tok], k: usize) -> bool {
 /// (`foo' OR 'BAR`); an input that starts with the quote does
 /// (`" OR "a`). A double-quoted operand after other text with no
 /// comparison (`foo" OR "BAR"`, `5" or 6" screen`) is prose.
-fn logic_operand_flags(t: &[&Tok], k: usize, qchar: u8, break_pos: usize) -> bool {
+fn logic_operand_flags(t: &[Tok], k: usize, qchar: u8, break_pos: usize) -> bool {
     let next = t.get(k + 1).map(|x| x.t);
     let after = t.get(k + 2);
-    if after.is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_str())) {
+    if after.is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_bytes())) {
         return true;
     }
-    if next == Some(T::Str) && qchar == b'\'' && t.get(k + 1).is_some_and(|x| x.text.as_str() == "'") {
+    if next == Some(T::Str) && qchar == b'\'' && t.get(k + 1).is_some_and(|x| x.text.as_bytes() == b"'") {
         return true;
     }
     if break_pos == 0 {
@@ -1250,7 +1689,7 @@ fn logic_operand_flags(t: &[&Tok], k: usize, qchar: u8, break_pos: usize) -> boo
         // `foo" OR 1` (measurement-shaped) and a double-quoted operand
         // with no comparison (`foo' OR "BAR`) do not.
         None | Some(T::Semi | T::Logic) => {
-            qchar != b'"' && !(next == Some(T::Str) && t.get(k + 1).is_some_and(|x| x.text.as_str() == "\""))
+            qchar != b'"' && !(next == Some(T::Str) && t.get(k + 1).is_some_and(|x| x.text.as_bytes() == b"\""))
         }
         // Prose continuation: `5" or 6" screen`, `foo' or 1 day`.
         Some(T::Name | T::Str | T::Kw) => false,
@@ -1258,51 +1697,51 @@ fn logic_operand_flags(t: &[&Tok], k: usize, qchar: u8, break_pos: usize) -> boo
     }
 }
 
-fn is_cmp(op: &str) -> bool {
+fn is_cmp(op: &[u8]) -> bool {
     matches!(
         op,
-        "=" | "=="
-            | "<"
-            | ">"
-            | "<="
-            | ">="
-            | "<>"
-            | "!="
-            | "<=>"
-            | "like"
-            | "is"
-            | "between"
-            | "in"
-            | "rlike"
-            | "regexp"
-            | "sounds"
+        b"=" | b"=="
+            | b"<"
+            | b">"
+            | b"<="
+            | b">="
+            | b"<>"
+            | b"!="
+            | b"<=>"
+            | b"like"
+            | b"is"
+            | b"between"
+            | b"in"
+            | b"rlike"
+            | b"regexp"
+            | b"sounds"
     )
 }
 
 /// SELECT with executable structure right after it (number, string,
 /// function, `*`, subquery) or a full SELECT..FROM, as opposed to prose
 /// ("union select committee").
-fn select_structural(t: &[&Tok], j: usize) -> bool {
+fn select_structural(t: &[Tok], j: usize) -> bool {
     select_from_inner(t, j, false)
         || matches!(
             t.get(j + 1).map(|x| x.t),
             Some(T::Num) | Some(T::Str) | Some(T::Func) | Some(T::Var) | Some(T::LParen)
         )
-        || t.get(j + 1).is_some_and(|x| x.t == T::Op && x.text.as_str() == "*")
+        || t.get(j + 1).is_some_and(|x| x.t == T::Op && x.text.as_bytes() == b"*")
 }
 
 /// CASE WHEN <comparison/select/function> THEN ...: the structural form.
 /// "case when ready then go" has no comparison before THEN and stays prose.
-fn case_when(t: &[&Tok], i: usize) -> bool {
-    if t.get(i + 1).map(|x| x.text.as_str()) != Some("when") {
+fn case_when(t: &[Tok], i: usize) -> bool {
+    if t.get(i + 1).map(|x| x.text.as_bytes()) != Some(b"when") {
         return false;
     }
     let mut structural = false;
     for x in t.iter().skip(i + 2).take(16) {
-        match x.text.as_str() {
-            "then" => return structural,
+        match x.text.as_bytes() {
+            b"then" => return structural,
             _ if x.t == T::Select || x.t == T::Func => structural = true,
-            _ if x.t == T::Op && is_cmp(x.text.as_str()) => structural = true,
+            _ if x.t == T::Op && is_cmp(x.text.as_bytes()) => structural = true,
             _ if x.t == T::Semi => return false,
             _ => {}
         }
@@ -1313,7 +1752,7 @@ fn case_when(t: &[&Tok], i: usize) -> bool {
 /// HAVING <operand> <comparison> ... in injection context: preceded by a
 /// number/quote/paren, or by a GROUP/ORDER BY shortly before. Bare
 /// "having 2 kids" (no comparison) and prose "having lunch = fun" stay out.
-fn having_cmp(t: &[&Tok], i: usize) -> bool {
+fn having_cmp(t: &[Tok], i: usize) -> bool {
     let prev_ok = i > 0
         && (matches!(t[i - 1].t, T::Num | T::Str | T::RParen)
             || t[..i].iter().rev().take(8).any(|x| x.t == T::OrderBy));
@@ -1330,16 +1769,16 @@ fn having_cmp(t: &[&Tok], i: usize) -> bool {
     t.iter()
         .skip(i + 2)
         .take(6)
-        .any(|x| x.t == T::Op && is_cmp(x.text.as_str()))
+        .any(|x| x.t == T::Op && is_cmp(x.text.as_bytes()))
 }
 
 /// <operand> NOT IN/LIKE/BETWEEN <(list)|string|number>: "1 NOT IN (2)",
 /// "x NOT IN (1,2)". Prose "not in stock" has no such operand/complement.
-fn not_in_like(t: &[&Tok], i: usize) -> bool {
+fn not_in_like(t: &[Tok], i: usize) -> bool {
     if i == 0
         || !matches!(
-            t.get(i + 1).map(|x| x.text.as_str()),
-            Some("in") | Some("like") | Some("between") | Some("regexp") | Some("rlike")
+            t.get(i + 1).map(|x| x.text.as_bytes()),
+            Some(b"in") | Some(b"like") | Some(b"between") | Some(b"regexp") | Some(b"rlike")
         )
     {
         return false;
@@ -1360,14 +1799,14 @@ fn not_in_like(t: &[&Tok], i: usize) -> bool {
 
 /// <number> DIV/MOD <number> <comparison>: "1 MOD 2=1". Bare math
 /// ("5 mod 2 homework") has no comparison after it.
-fn div_mod_cmp(t: &[&Tok], i: usize) -> bool {
+fn div_mod_cmp(t: &[Tok], i: usize) -> bool {
     i > 0
         && matches!(t[i - 1].t, T::Num | T::Str | T::RParen)
         && matches!(t.get(i + 1).map(|x| x.t), Some(T::Num) | Some(T::Str))
-        && t.get(i + 2).is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_str()))
+        && t.get(i + 2).is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_bytes()))
 }
 
-fn tautology(t: &[&Tok], i: usize) -> bool {
+fn tautology(t: &[Tok], i: usize) -> bool {
     let prev = t[i - 1].t;
     if !matches!(prev, T::Num | T::Str | T::Name | T::RParen | T::Var) {
         return false;
@@ -1377,39 +1816,39 @@ fn tautology(t: &[&Tok], i: usize) -> bool {
 
 /// The operand of AND/OR at `j`, with an optional NOT in front of it
 /// ("1 AND NOT 1=2", "' AND NOT 'a'='b", "1 OR NOT FALSE").
-fn operand_after_logic(t: &[&Tok], prev: T, j: usize) -> bool {
+fn operand_after_logic(t: &[Tok], prev: T, j: usize) -> bool {
     let ty = |k: usize| t.get(k).map(|x| x.t);
-    let txt = |k: usize| t.get(k).map_or("", |x| x.text.as_str());
-    if ty(j) == Some(T::Op) && txt(j) == "not" {
+    let txt = |k: usize| -> &[u8] { t.get(k).map_or(b"", |x| x.text.as_bytes()) };
+    if ty(j) == Some(T::Op) && txt(j) == b"not" {
         return operand_after_logic(t, prev, j + 1);
     }
     match ty(j) {
         Some(T::Func) => {
             let f = txt(j);
-            if f == "exists" {
+            if f == b"exists" {
                 return ty(j + 1) == Some(T::LParen) && ty(j + 2) == Some(T::Select);
             }
-            dangerous_func(f)
+            dangerous_func(f).is_some()
                 || matches!(
                     f,
-                    "ascii"
-                        | "substring"
-                        | "substr"
-                        | "mid"
-                        | "length"
-                        | "char"
-                        | "chr"
-                        | "if"
-                        | "iif"
-                        | "ord"
-                        | "hex"
-                        | "unhex"
-                        | "count"
-                        | "version"
-                        | "database"
-                        | "user"
-                        | "concat"
-                        | "updatexml"
+                    b"ascii"
+                        | b"substring"
+                        | b"substr"
+                        | b"mid"
+                        | b"length"
+                        | b"char"
+                        | b"chr"
+                        | b"if"
+                        | b"iif"
+                        | b"ord"
+                        | b"hex"
+                        | b"unhex"
+                        | b"count"
+                        | b"version"
+                        | b"database"
+                        | b"user"
+                        | b"concat"
+                        | b"updatexml"
                 )
                 || ty(j + 1) == Some(T::LParen) && matches!(prev, T::Num | T::Str | T::RParen)
         }
@@ -1419,51 +1858,51 @@ fn operand_after_logic(t: &[&Tok], prev: T, j: usize) -> bool {
         // (`@@version`) is extraction-shaped even bare -- stricter
         // than libinjection, declared.
         Some(T::Var) => {
-            txt(j).starts_with("@@")
+            txt(j).starts_with(b"@@")
                 || t.get(j + 1)
-                    .is_some_and(|x| (x.t == T::Op && is_cmp(x.text.as_str())) || x.t == T::Semi)
+                    .is_some_and(|x| (x.t == T::Op && is_cmp(x.text.as_bytes())) || x.t == T::Semi)
                 // `1 OR @version mod 2` / `... mod (2)`: the variable
                 // is an arithmetic operand, not a mention.
-                || (matches!(txt(j + 1), "mod" | "div")
+                || (matches!(txt(j + 1), b"mod" | b"div")
                     && (matches!(ty(j + 2), Some(T::Num | T::Var))
                         || (ty(j + 2) == Some(T::LParen)
                             && matches!(ty(j + 3), Some(T::Num | T::Var)))))
         }
         Some(T::LParen) => {
             matches!(ty(j + 1), Some(T::Num) | Some(T::Str) | Some(T::Select) | Some(T::Var))
-                || (ty(j + 1) == Some(T::Kw) && matches!(txt(j + 1), "case" | "true" | "false"))
-                || (ty(j + 1) == Some(T::Op) && txt(j + 1) == "not")
-                || (ty(j + 1) == Some(T::Func) && txt(j + 1) == "exists")
+                || (ty(j + 1) == Some(T::Kw) && matches!(txt(j + 1), b"case" | b"true" | b"false"))
+                || (ty(j + 1) == Some(T::Op) && txt(j + 1) == b"not")
+                || (ty(j + 1) == Some(T::Func) && txt(j + 1) == b"exists")
         }
         // "1 OR TRUE": boolean literal after a numeric/quote context.
         // "true or false" (prev is a name) stays prose.
-        Some(T::Kw) if matches!(txt(j), "true" | "false") => {
+        Some(T::Kw) if matches!(txt(j), b"true" | b"false") => {
             matches!(prev, T::Num | T::Str | T::RParen)
         }
-        Some(T::Kw) if txt(j) == "case" => case_when(t, j),
+        Some(T::Kw) if txt(j) == b"case" => case_when(t, j),
         // `1 OR BINARY 'a'='b'`, `1 OR _binary 'a'='b'` (spaced form;
         // the glued introducer lexes as one string token).
-        Some(T::Kw) if txt(j) == "binary" => {
+        Some(T::Kw) if txt(j) == b"binary" => {
             matches!(ty(j + 1), Some(T::Str | T::Num))
-                && t.get(j + 2).is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_str()))
+                && t.get(j + 2).is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_bytes()))
         }
         Some(T::Num) | Some(T::Str) | Some(T::Name) => {
             // Spaced charset introducer: `_binary 'a'='b'`.
             if ty(j) == Some(T::Name)
-                && txt(j).starts_with('_')
+                && txt(j).starts_with(b"_")
                 && matches!(ty(j + 1), Some(T::Str | T::Num))
-                && t.get(j + 2).is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_str()))
+                && t.get(j + 2).is_some_and(|x| x.t == T::Op && is_cmp(x.text.as_bytes()))
             {
                 return true;
             }
             // Multi-word comparisons: `5 SOUNDS LIKE 5`,
             // `name IS NOT NULL`, `1 IS TRUE`.
-            if txt(j + 1) == "sounds" && txt(j + 2) == "like" {
+            if txt(j + 1) == b"sounds" && txt(j + 2) == b"like" {
                 return matches!(ty(j + 3), Some(T::Num | T::Str | T::Name));
             }
-            if txt(j + 1) == "is" {
-                let k = if txt(j + 2) == "not" { j + 3 } else { j + 2 };
-                if matches!(txt(k), "null" | "true" | "false") {
+            if txt(j + 1) == b"is" {
+                let k = if txt(j + 2) == b"not" { j + 3 } else { j + 2 };
+                if matches!(txt(k), b"null" | b"true" | b"false") {
                     return matches!(prev, T::Num | T::Str | T::RParen) || ty(j) != Some(T::Name);
                 }
             }
@@ -1472,7 +1911,7 @@ fn operand_after_logic(t: &[&Tok], prev: T, j: usize) -> bool {
             if ty(j) == Some(T::Num)
                 && matches!(prev, T::Num | T::Str | T::RParen)
                 && t.get(j + 1)
-                    .is_some_and(|x| x.t == T::Op && matches!(x.text.as_str(), "%" | "*" | "/" | "div" | "mod"))
+                    .is_some_and(|x| x.t == T::Op && matches!(x.text.as_bytes(), b"%" | b"*" | b"/" | b"div" | b"mod"))
                 && matches!(ty(j + 2), Some(T::Num | T::Str | T::Func | T::Var))
             {
                 return true;
@@ -1482,26 +1921,26 @@ fn operand_after_logic(t: &[&Tok], prev: T, j: usize) -> bool {
             // (`or 2 3%2`) stays benign, as in the oracle.
             if ty(j) == Some(T::Num)
                 && ty(j + 1) == Some(T::Num)
-                && (txt(j + 1).contains(".e") || txt(j + 1).ends_with('e'))
+                && (txt(j + 1).windows(2).any(|w| w == b".e") || txt(j + 1).ends_with(b"e"))
                 && t.get(j + 2).is_some_and(|x| x.t == T::Op)
             {
                 return true;
             }
             // <operand> NOT IN/LIKE ... as the comparison itself
-            if ty(j + 1) == Some(T::Op) && txt(j + 1) == "not" {
+            if ty(j + 1) == Some(T::Op) && txt(j + 1) == b"not" {
                 return not_in_like(t, j + 1);
             }
             let (Some(o), Some(b)) = (t.get(j + 1), t.get(j + 2)) else {
                 return false;
             };
-            if o.t != T::Op || !(is_cmp(o.text.as_str()) || matches!(o.text.as_str(), "div" | "mod")) {
+            if o.t != T::Op || !(is_cmp(o.text.as_bytes()) || matches!(o.text.as_bytes(), b"div" | b"mod")) {
                 return false;
             }
             if ty(j) == Some(T::Name) && b.t == T::Name {
                 // "a or b=c" in prose is unusual but possible; require identity (x=x)
                 // Identity, ignoring the backtick-identifier marker
                 // (`a` = a is the same tautology as a = a).
-                return t[j].text.as_str().trim_start_matches('`') == b.text.as_str().trim_start_matches('`');
+                return trim_backticks(t[j].text.as_bytes()) == trim_backticks(b.text.as_bytes());
             }
             matches!(b.t, T::Num | T::Str | T::Name | T::Var | T::Func | T::LParen | T::Kw)
         }
