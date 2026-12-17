@@ -105,6 +105,22 @@ impl Cache {
     }
 }
 
+const POOL_SHARDS: usize = 16;
+
+#[repr(align(64))]
+#[allow(clippy::vec_box)]
+struct CacheShard(Mutex<Vec<Box<Cache>>>);
+
+#[inline]
+fn pool_shard_idx() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (POOL_SHARDS - 1);
+    }
+    SHARD.with(|&i| i)
+}
+
 enum BitParSlot {
     Unknown,
     /// The program does not qualify (look-arounds, size): Pike VM.
@@ -125,8 +141,7 @@ pub struct Regex {
     /// no nested collapse): same DFS priority order as expanded.
     compact_cap: Option<compile::Program>,
     prefilter: Option<Prefilter>,
-    #[allow(clippy::vec_box)]
-    pool: Mutex<Vec<Box<Cache>>>,
+    pool: Box<[CacheShard; POOL_SHARDS]>,
     budget: usize,
     /// Expansion-heavy program: step-capped backtracker before the DFA
     /// (when no compact program already handles it).
@@ -189,7 +204,7 @@ impl Regex {
             compact,
             compact_cap,
             prefilter,
-            pool: Mutex::new(Vec::new()),
+            pool: Box::new(std::array::from_fn(|_| CacheShard(Mutex::new(Vec::new())))),
             budget: dfa_budget,
             bt_first,
             bitpar: Mutex::new(BitParSlot::Unknown),
@@ -341,7 +356,8 @@ impl Regex {
     }
 
     fn take_cache(&self) -> Box<Cache> {
-        let popped = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let shard = &self.pool[pool_shard_idx()];
+        let popped = shard.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
         popped.unwrap_or_else(|| {
             Box::new(Cache {
                 dfa: dfa::DfaCache::new(&self.prog, self.budget),
@@ -353,8 +369,10 @@ impl Regex {
     }
 
     fn give_cache(&self, c: Box<Cache>) {
-        let mut g = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() < POOL_MAX {
+        let shard = &self.pool[pool_shard_idx()];
+        let mut g = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+        let per_shard_max = (POOL_MAX / POOL_SHARDS).max(2);
+        if g.len() < per_shard_max {
             g.push(c);
         }
     }
@@ -1033,7 +1051,7 @@ mod tests {
         assert!(!r.is_match(&body));
         assert!(r.captures(&body).is_none());
         {
-            let pool = r.pool.lock().unwrap();
+            let pool = r.pool[pool_shard_idx()].0.lock().unwrap();
             assert!(
                 pool.iter().any(|c| c.dfa_thrash_min_len == Some(body.len())),
                 "thrash not recorded"

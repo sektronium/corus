@@ -25,7 +25,7 @@ reliability, and security — measured, not promised.
 
 | Measurement | Result |
 |---|---|
-| Automated test suite | **236/236** (`cargo test --release`), clippy `-D warnings` and fmt clean |
+| Automated test suite | **241/241** (`cargo test --release`), clippy `-D warnings` and fmt clean |
 | CRS v4, rule-by-rule harness | **5,261/5,265 raw (99.92%)**; 5,265/5,265 with documented overrides; remaining 4 are platform cases, zero real detection failures |
 | CRS v4, official go-ftw (dedicated CPU) | **5,336/5,340 raw (99.93%)**; 5,340/5,340 with overrides |
 | Full CRS benchmark (640 rules, 502 cases, dedicated CPU) | PL1 p50 **1.27 ms**; PL4 p50 **1.87 ms**; 502/502 cases evaluated; RSS 45–47 MiB |
@@ -35,8 +35,19 @@ Declared limits, with denominators, in
 [LIMITATIONS.md](LIMITATIONS.md): no known external user, no
 production connector, partial XML, regex without `\p{...}`, total
 equivalence with libinjection does not hold, synthetic benchmark on
-one machine/one day, platform overrides, and MSRV 1.80 CI not yet run
-externally.
+one machine/one day, platform overrides.
+
+### Engine hot-path A/B (2026-12-17 vs. `d15b01c`)
+
+Measured on `rules/corus-baseline.conf` (29 rules, 40,000 requests, 3 interleaved rounds, WSL2 Intel i5-1145G7; identical verdicts: `blocked=8000 (20.0%)`) and `examples/regex_bench` (200,000 ops, 10 CRS-style patterns x 10 inputs):
+
+| Benchmark | Baseline (`d15b01c`) | Optimized | Delta |
+| --- | --- | --- | --- |
+| `corus bench` (1 thread) | 29,718 req/s · p50 29.4 µs · p99 65.5 µs | **34,185 req/s** · p50 25.8 µs · p99 58.1 µs | **+15.0%** throughput · **-12.2%** p50 · **-11.3%** p99 |
+| `corus bench` (4 threads) | 77,179 req/s · p50 40.0 µs · p99 120.2 µs | **91,624 req/s** · p50 33.7 µs · p99 106.9 µs | **+18.7%** throughput · **-15.7%** p50 · **-11.1%** p99 |
+| `corus bench` (8 threads) | 75,176 req/s · p50 90.2 µs · p99 205.0 µs | **87,820 req/s** · p50 79.8 µs · p99 179.3 µs | **+16.8%** throughput · **-11.5%** p50 · **-12.5%** p99 |
+| `regex_bench` (with prefilter) | 120.0 ns/op (5 matches) | **98.3 ns/op** (5 matches) | **-18.1%** (1.22x) |
+| `regex_bench` (pure DFA, no prefilter) | 275.2 ns/op (5 matches) | **152.5 ns/op** (5 matches) | **-44.6%** (1.80x) |
 
 ## Build and test
 

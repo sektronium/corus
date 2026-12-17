@@ -328,35 +328,33 @@ fn parse_disposition(value: &[u8], part: &mut Part, flags: &mut Flags) {
                 }
                 part.name_star = Some(v);
             }
-            n if cont(n, b"filename").is_some() => {
-                let (idx, encoded) = cont(n, b"filename").unwrap();
-                let v = if encoded {
-                    let (v, dangerous) = decode_ext_value(&val);
-                    if dangerous {
-                        flags.filename_conflict = true;
-                    }
-                    v
-                } else {
-                    val
-                };
-                continuation.push((idx, v));
-                flags.filename_conflict = true;
+            n => {
+                if let Some((idx, encoded)) = cont(n, b"filename") {
+                    let v = if encoded {
+                        let (v, dangerous) = decode_ext_value(&val);
+                        if dangerous {
+                            flags.filename_conflict = true;
+                        }
+                        v
+                    } else {
+                        val
+                    };
+                    continuation.push((idx, v));
+                    flags.filename_conflict = true;
+                } else if let Some((idx, encoded)) = cont(n, b"name") {
+                    let v = if encoded {
+                        let (v, dangerous) = decode_ext_value(&val);
+                        if dangerous {
+                            flags.name_conflict = true;
+                        }
+                        v
+                    } else {
+                        val
+                    };
+                    name_continuation.push((idx, v));
+                    flags.name_conflict = true;
+                }
             }
-            n if cont(n, b"name").is_some() => {
-                let (idx, encoded) = cont(n, b"name").unwrap();
-                let v = if encoded {
-                    let (v, dangerous) = decode_ext_value(&val);
-                    if dangerous {
-                        flags.name_conflict = true;
-                    }
-                    v
-                } else {
-                    val
-                };
-                name_continuation.push((idx, v));
-                flags.name_conflict = true;
-            }
-            _ => {}
         }
     }
     if !continuation.is_empty() {

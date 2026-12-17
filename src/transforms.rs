@@ -270,7 +270,10 @@ fn case_scan(input: &[u8], want_upper: bool) -> (bool, bool) {
     let (mut case, mut nonascii) = (0u64, 0u64);
     let mut chunks = input.chunks_exact(8);
     for ch in &mut chunks {
-        let x = u64::from_le_bytes(ch.try_into().unwrap());
+        let Ok(arr) = <[u8; 8]>::try_from(ch) else {
+            continue;
+        };
+        let x = u64::from_le_bytes(arr);
         let m = x & !HIGHS;
         nonascii |= x & HIGHS;
         case |= m.wrapping_add(ONES * lo) & !m.wrapping_add(ONES * hi) & HIGHS;
@@ -295,7 +298,10 @@ fn whitespace_trigger(input: &[u8], compress: bool) -> bool {
     let mut prev_space = false;
     let mut chunks = input.chunks_exact(8);
     for ch in &mut chunks {
-        let x = u64::from_le_bytes(ch.try_into().unwrap());
+        let Ok(arr) = <[u8; 8]>::try_from(ch) else {
+            continue;
+        };
+        let x = u64::from_le_bytes(arr);
         let m = x & !HIGHS;
         // b in 0x09..=0x0D (\t\n\v\f\r) via the masked-add range test.
         let range = m.wrapping_add(ONES * 0x77) & !m.wrapping_add(ONES * 0x72) & HIGHS;
@@ -955,7 +961,10 @@ fn has_any(input: &[u8], pats: &[&[u8]]) -> bool {
     let mut base = 0;
     let mut chunks = input.chunks_exact(8);
     for ch in &mut chunks {
-        let x = u64::from_le_bytes(ch.try_into().unwrap());
+        let Ok(arr) = <[u8; 8]>::try_from(ch) else {
+            continue;
+        };
+        let x = u64::from_le_bytes(arr);
         let candidate = match nf {
             0 => false,
             1 => has_zero_byte(x ^ m[0]),

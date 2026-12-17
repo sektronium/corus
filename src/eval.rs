@@ -264,7 +264,7 @@ impl TxData {
             k => {
                 if excluded(k, k, b"") {
                     // ctl:ruleRemoveTargetByTag etc. also removes scalar vars.
-                } else if let Some(v) = &self.single[k as usize] {
+                } else if let Some(v) = self.scalar_slice(k) {
                     out.push(Item {
                         kind: k,
                         key: Cow::Borrowed(b""),
@@ -275,12 +275,20 @@ impl TxData {
             }
         }
         if spec.count {
+            const SMALL_NUMS: [&[u8]; 17] = [
+                b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b"10", b"11", b"12", b"13", b"14", b"15",
+                b"16",
+            ];
             let n = out.len() - start;
             out.truncate(start);
+            let value = match SMALL_NUMS.get(n) {
+                Some(&s) => Cow::Borrowed(s),
+                None => Cow::Owned(n.to_string().into_bytes()),
+            };
             out.push(Item {
                 kind: k,
                 key: Cow::Borrowed(b""),
-                value: Cow::Owned(n.to_string().into_bytes()),
+                value,
                 cache: None,
             });
         }
@@ -331,7 +339,7 @@ impl Transaction {
 
     /// Evaluates one link of a rule. Returns the matches (immutable phase).
     fn match_link(&mut self, rule: &Rule, starter: &RuleMeta, phase: u8) -> Vec<Match> {
-        let waf = self.waf.clone();
+        let waf = &self.waf;
         let chain: &[Transform] = &waf.chains[rule.chain_id as usize];
         let removed_targets: Vec<(VarKind, Option<Selector>)> = if self.removed_targets.is_empty() {
             Vec::new()
@@ -352,7 +360,7 @@ impl Transaction {
         let data = &self.data;
         let tcache = &mut self.tcache;
         let tcache_bytes = &mut self.tcache_bytes;
-        let mut items = Vec::with_capacity(16);
+        let mut items = Vec::new();
         let cacheable = waf.chain_shared[rule.chain_id as usize];
         if rule.target.specs.is_empty() {
             items.push(Item {
@@ -501,9 +509,6 @@ impl Transaction {
                 });
             }
         }
-        if crate::budget::expired() {
-            self.budget_hit = true;
-        }
         matches
     }
 
@@ -527,8 +532,8 @@ impl Transaction {
                 self.budget_hit = true;
                 return false;
             }
-            self.data.single[VarKind::MatchedVar as usize] = Some(m.value.clone());
-            self.data.single[VarKind::MatchedVarName as usize] = Some(m.name.clone());
+            self.data.single[VarKind::MatchedVar as usize] = Some(Cow::Owned(m.value.clone()));
+            self.data.single[VarKind::MatchedVarName as usize] = Some(Cow::Owned(m.name.clone()));
             self.data.colls[VarKind::MatchedVars as usize].push((m.name.clone(), m.value.clone()));
             if let Some(cap) = &m.capture {
                 for i in 0..10usize {
@@ -675,7 +680,7 @@ impl Transaction {
                     self.inconclusive
                         .get_or_insert_with(|| "persistent collection key too large".to_string());
                 }
-                self.data.single[VarKind::UserId as usize] = Some(k.clone());
+                self.data.single[VarKind::UserId as usize] = Some(Cow::Owned(k.clone()));
                 let snap = self.waf.persist.load(VarKind::User, &k);
                 self.data.pcolls.insert(VarKind::User, (k, snap));
             }
@@ -686,7 +691,7 @@ impl Transaction {
                     self.inconclusive
                         .get_or_insert_with(|| "persistent collection key too large".to_string());
                 }
-                self.data.single[VarKind::SessionId as usize] = Some(k.clone());
+                self.data.single[VarKind::SessionId as usize] = Some(Cow::Owned(k.clone()));
                 let snap = self.waf.persist.load(VarKind::Session, &k);
                 self.data.pcolls.insert(VarKind::Session, (k, snap));
             }
@@ -703,15 +708,21 @@ impl Transaction {
                 Ctl::AuditEngine(m) => self.audit_engine = *m,
                 Ctl::AuditLogParts(p) => {
                     if let Some(add) = p.strip_prefix('+') {
+                        let s = self
+                            .audit_parts
+                            .get_or_insert_with(|| self.waf.config.audit_parts.clone());
                         for ch in add.chars() {
-                            if !self.audit_parts.contains(ch) {
-                                self.audit_parts.push(ch);
+                            if !s.contains(ch) {
+                                s.push(ch);
                             }
                         }
                     } else if let Some(del) = p.strip_prefix('-') {
-                        self.audit_parts.retain(|ch| !del.contains(ch));
+                        let s = self
+                            .audit_parts
+                            .get_or_insert_with(|| self.waf.config.audit_parts.clone());
+                        s.retain(|ch| !del.contains(ch));
                     } else {
-                        self.audit_parts = p.clone();
+                        self.audit_parts = Some(p.clone());
                     }
                 }
                 Ctl::Ignored => {}
@@ -748,6 +759,18 @@ impl Transaction {
         if self.budget_hit && phase < 5 {
             return self.budget_exhausted();
         }
+        if self.waf.phases[phase as usize].is_empty() {
+            if phase == 5 {
+                if self.inconclusive.take().is_some() {
+                    self.anomaly("evaluation_inconclusive");
+                }
+                return None;
+            }
+            if crate::budget::expired() {
+                return self.budget_exhausted();
+            }
+            return self.resolve_inconclusive();
+        }
         let waf = self.waf.clone();
         let mut skip = 0u32;
         let mut skip_after: Option<String> = None;
@@ -780,7 +803,7 @@ impl Transaction {
             }
             let mut acc = Vec::new();
             let hit = self.eval_chain(rule, rule, phase, &mut acc);
-            if self.budget_hit || crate::budget::expired() {
+            if self.budget_hit || (hit && crate::budget::expired()) {
                 if phase == 5 {
                     if hit {
                         self.record_match(rule, phase, acc);
@@ -870,6 +893,9 @@ impl Transaction {
             }
             return None;
         }
+        if self.budget_hit || crate::budget::expired() {
+            return self.budget_exhausted();
+        }
         // Some operator could not decide exactly (e.g. an invalid pattern built
         // from request data): fail closed instead of treating it as no-match.
         self.resolve_inconclusive()
@@ -883,7 +909,7 @@ impl Transaction {
                 .map(crate::operators::atoi)
                 .unwrap_or(255);
             if (s as i64) < cur {
-                self.data.single[VarKind::HighestSeverity as usize] = Some(s.to_string().into_bytes());
+                self.data.single[VarKind::HighestSeverity as usize] = Some(Cow::Owned(s.to_string().into_bytes()));
             }
         }
         if !rule.log && !rule.auditlog {

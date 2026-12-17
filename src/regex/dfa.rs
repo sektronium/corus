@@ -62,12 +62,17 @@ pub struct DfaCache {
     keys: Vec<Arc<[u64]>>,
     map: HashMap<Arc<[u64]>, u32>,
     trans: Vec<u32>,
+    /// Cached EOI match verdict per state: 0 = unknown, 1 = false, 2 = true.
+    eoi: Vec<u8>,
+    /// Cached initial state id (cleared on cache flush).
+    start: Option<u32>,
     stride: usize,
     words: usize,
     max_states: usize,
     seen: SparseSet,
     stack: Vec<u32>,
     consuming: Vec<u32>,
+    scratch: Vec<u64>,
 }
 
 #[inline]
@@ -90,19 +95,22 @@ impl DfaCache {
     pub fn new(prog: &Program, budget_bytes: usize) -> Self {
         let stride = prog.classes.n;
         let words = prog.insts.len().div_ceil(64);
-        let per_state = stride * 4 + 96 + (words + 1) * 8;
+        let per_state = stride * 4 + 97 + (words + 1) * 8;
         DfaCache {
             bytes: 0,
             budget: budget_bytes.max(4096),
             keys: Vec::new(),
             map: HashMap::new(),
             trans: Vec::new(),
+            eoi: Vec::new(),
+            start: None,
             stride,
             words,
             max_states: (budget_bytes / per_state).clamp(32, 200_000),
             seen: SparseSet::new(prog.insts.len()),
             stack: Vec::new(),
             consuming: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 
@@ -110,17 +118,19 @@ impl DfaCache {
         self.keys.clear();
         self.map.clear();
         self.trans.clear();
+        self.eoi.clear();
+        self.start = None;
         GLOBAL_BYTES.fetch_sub(self.bytes, Ordering::Relaxed);
         self.bytes = 0;
     }
 
-    fn intern(&mut self, key: Vec<u64>) -> Option<u32> {
-        if let Some(&id) = self.map.get(&key[..]) {
+    fn intern(&mut self, key: &[u64]) -> Option<u32> {
+        if let Some(&id) = self.map.get(key) {
             return Some(id);
         }
         // Cost of one state: the key (shared by map and list), its transition
-        // row and the bookkeeping of both containers.
-        let cost = key.len() * 8 + 16 + self.stride * 4 + 96;
+        // row, EOI cache byte and the bookkeeping of both containers.
+        let cost = key.len() * 8 + 16 + self.stride * 4 + 97;
         if self.keys.len() >= self.max_states
             || self.bytes + cost > self.budget
             || GLOBAL_BYTES.load(Ordering::Relaxed) + cost > GLOBAL_CAP.load(Ordering::Relaxed)
@@ -134,6 +144,7 @@ impl DfaCache {
         self.keys.push(k.clone());
         self.map.insert(k, id);
         self.trans.extend(std::iter::repeat(UNKNOWN).take(self.stride));
+        self.eoi.push(0);
         Some(id)
     }
 
@@ -192,7 +203,10 @@ impl DfaCache {
             self.stack.clear();
             MATCH
         } else {
-            let mut bits = vec![0u64; self.words];
+            let mut nk = std::mem::take(&mut self.scratch);
+            nk.clear();
+            nk.resize(self.words + 1, 0);
+            nk[0] = (if is_word(b) { F_WORD } else { 0 } | if b == b'\n' { F_NL } else { 0 }) as u64;
             for &pc in &self.consuming {
                 let next = match prog.insts[pc as usize] {
                     Inst::Byte { b: x, next } if x == b => Some(next),
@@ -200,20 +214,19 @@ impl DfaCache {
                     _ => None,
                 };
                 if let Some(next) = next {
-                    bits[next as usize / 64] |= 1u64 << (next % 64);
+                    nk[1 + next as usize / 64] |= 1u64 << (next % 64);
                 }
             }
             if !prog.anchored {
-                bits[prog.start as usize / 64] |= 1u64 << (prog.start % 64);
+                nk[1 + prog.start as usize / 64] |= 1u64 << (prog.start % 64);
             }
-            if bits.iter().all(|&w| w == 0) {
-                DEAD
+            let res = if nk[1..].iter().all(|&w| w == 0) {
+                Some(DEAD)
             } else {
-                let mut nk = Vec::with_capacity(self.words + 1);
-                nk.push(if is_word(b) { F_WORD } else { 0 } as u64 | if b == b'\n' { F_NL } else { 0 } as u64);
-                nk.extend_from_slice(&bits);
-                self.intern(nk)?
-            }
+                self.intern(&nk)
+            };
+            self.scratch = nk;
+            res?
         };
         let cls = prog.classes.map[b as usize] as usize;
         self.trans[s as usize * self.stride + cls] = r;
@@ -230,17 +243,27 @@ impl Drop for DfaCache {
 /// `Ok(None)` when the cache thrashes (caller falls back to the Pike VM);
 /// `Err(Timeout)` when the transaction deadline passed while building states.
 pub fn is_match(prog: &Program, cache: &mut DfaCache, input: &[u8]) -> Result<Option<bool>, Timeout> {
-    let mut start_key = vec![0u64; cache.words + 1];
-    start_key[0] = F_START as u64;
-    start_key[1 + prog.start as usize / 64] |= 1u64 << (prog.start % 64);
-    let mut s = match cache.intern(start_key.clone()) {
+    let mut s = match cache.start {
         Some(s) => s,
         None => {
-            cache.clear();
-            match cache.intern(start_key) {
-                Some(s) => s,
-                None => return Ok(None),
-            }
+            let mut start_key = std::mem::take(&mut cache.scratch);
+            start_key.clear();
+            start_key.resize(cache.words + 1, 0);
+            start_key[0] = F_START as u64;
+            start_key[1 + prog.start as usize / 64] |= 1u64 << (prog.start % 64);
+            let id = match cache.intern(&start_key) {
+                Some(s) => Some(s),
+                None => {
+                    cache.clear();
+                    cache.intern(&start_key)
+                }
+            };
+            cache.scratch = start_key;
+            let Some(id) = id else {
+                return Ok(None);
+            };
+            cache.start = Some(id);
+            id
         }
     };
     let stride = cache.stride;
@@ -260,7 +283,7 @@ pub fn is_match(prog: &Program, cache: &mut DfaCache, input: &[u8]) -> Result<Op
                     }
                     let key = cache.keys[s as usize].clone();
                     cache.clear();
-                    s = match cache.intern(key.to_vec()) {
+                    s = match cache.intern(&key) {
                         Some(s) => s,
                         None => return Ok(None),
                     };
@@ -279,8 +302,13 @@ pub fn is_match(prog: &Program, cache: &mut DfaCache, input: &[u8]) -> Result<Op
         }
         s = t;
     }
+    let cached = cache.eoi[s as usize];
+    if cached != 0 {
+        return Ok(Some(cached == 2));
+    }
     let key = cache.keys[s as usize].clone();
     let m = cache.closure(prog, &key[1..], key[0] as u32, None);
     cache.stack.clear();
+    cache.eoi[s as usize] = if m { 2 } else { 1 };
     Ok(Some(m))
 }

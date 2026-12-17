@@ -12,6 +12,7 @@ usage:
   corus bench -c <rules.conf> [-n requests] [-t threads]
   corus proxy -c <rules.conf> --listen 127.0.0.1:8080 --upstream 127.0.0.1:80
               [--workers 512] [--max-conns-per-ip 64] [--max-buffered-mb 1024]
+              [--body-min-rate 0] [--forwarded-for]
               [--allow-encoded-bodies] [--reload-check-secs 0]
   corus version";
 
@@ -26,6 +27,8 @@ struct Args {
     workers: usize,
     per_ip: usize,
     max_buffered_mb: usize,
+    body_min_rate: usize,
+    forwarded_for: bool,
     allow_encoded: bool,
     reload_secs: u64,
 }
@@ -44,6 +47,8 @@ fn parse_args() -> Result<Args, String> {
         workers: 512,
         per_ip: 64,
         max_buffered_mb: 1024,
+        body_min_rate: 0,
+        forwarded_for: false,
         allow_encoded: false,
         reload_secs: 0,
     };
@@ -59,6 +64,8 @@ fn parse_args() -> Result<Args, String> {
             "--workers" => a.workers = val()?.parse().map_err(|_| "bad --workers")?,
             "--max-conns-per-ip" => a.per_ip = val()?.parse().map_err(|_| "bad --max-conns-per-ip")?,
             "--max-buffered-mb" => a.max_buffered_mb = val()?.parse().map_err(|_| "bad --max-buffered-mb")?,
+            "--body-min-rate" => a.body_min_rate = val()?.parse().map_err(|_| "bad --body-min-rate")?,
+            "--forwarded-for" => a.forwarded_for = true,
             "--allow-encoded-bodies" => a.allow_encoded = true,
             "--reload-check-secs" => a.reload_secs = val()?.parse().map_err(|_| "bad --reload-check-secs")?,
             _ => return Err(format!("unknown argument {x}\n\n{USAGE}")),
@@ -123,9 +130,9 @@ fn parse_raw(data: &[u8]) -> Result<RawRequest, String> {
             if size == 0 {
                 break;
             }
-            let end = (i + size).min(body.len());
+            let end = i.saturating_add(size).min(body.len());
             out.extend_from_slice(&body[i..end]);
-            i = end + 2;
+            i = end.saturating_add(2);
             if i >= body.len() {
                 break;
             }
@@ -361,6 +368,8 @@ fn main() -> ExitCode {
                 workers: args.workers,
                 max_conns_per_ip: args.per_ip,
                 max_buffered: args.max_buffered_mb.saturating_mul(1 << 20),
+                body_min_rate: args.body_min_rate,
+                forwarded_for: args.forwarded_for,
                 reject_encoded_bodies: !args.allow_encoded,
                 ..Default::default()
             };

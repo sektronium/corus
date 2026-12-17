@@ -232,7 +232,10 @@ fn has_trigger(input: &[u8]) -> bool {
     let has_zero = |x: u64| x.wrapping_sub(ONES) & !x & 0x8080_8080_8080_8080 != 0;
     let mut chunks = input.chunks_exact(8);
     for ch in &mut chunks {
-        let x = u64::from_le_bytes(ch.try_into().unwrap());
+        let Ok(arr) = <[u8; 8]>::try_from(ch) else {
+            continue;
+        };
+        let x = u64::from_le_bytes(arr);
         if has_zero(x ^ ONES.wrapping_mul(b'<' as u64))
             || has_zero(x ^ ONES.wrapping_mul(b'=' as u64))
             || has_zero(x ^ ONES.wrapping_mul(b':' as u64))

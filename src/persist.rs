@@ -242,7 +242,7 @@ impl PersistStore {
         // fresh write nor be carried over to it.
         let cur = r.vars.get(var).map(|(v, e)| (v.clone(), *e));
         let new = match op {
-            SetOp::Delete => unreachable!(),
+            SetOp::Delete => return (None, None),
             SetOp::Set => value.to_vec(),
             SetOp::Add | SetOp::Sub => {
                 let a = cur.as_ref().map(|(v, _)| crate::operators::atoi(v)).unwrap_or(0);

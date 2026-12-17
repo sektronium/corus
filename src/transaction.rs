@@ -5,9 +5,11 @@ use crate::body::{self, multipart, Pairs};
 use crate::rule::{AllowScope, BodyProcessor, EngineMode, RuleSelector, Sanitize};
 use crate::variables::{Selector, VarKind, NUM_VARS};
 use crate::waf::{AuditMode, LimitAction, WafInner};
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub type Coll = Vec<(Vec<u8>, Vec<u8>)>;
@@ -41,12 +43,193 @@ pub struct MatchedRule {
 
 pub(crate) type PColls = HashMap<VarKind, (Vec<u8>, BTreeMap<Vec<u8>, Vec<u8>>)>;
 
+#[repr(align(64))]
+struct GlobalTxSeq(AtomicU64);
+
+static GLOBAL_TX_SEQ: GlobalTxSeq = GlobalTxSeq(AtomicU64::new(0));
+
+#[inline]
+fn next_tx_seq() -> u64 {
+    const BATCH: u64 = 64;
+    thread_local! {
+        static LOCAL: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+    LOCAL
+        .try_with(|c| {
+            let (cur, end) = c.get();
+            if cur < end {
+                c.set((cur + 1, end));
+                cur
+            } else {
+                let base = GLOBAL_TX_SEQ.0.fetch_add(BATCH, Ordering::Relaxed);
+                c.set((base + 1, base + BATCH));
+                base
+            }
+        })
+        .unwrap_or_else(|_| GLOBAL_TX_SEQ.0.fetch_add(1, Ordering::Relaxed))
+}
+
+#[inline]
+fn format_tx_id(hi: u64, lo: u32) -> [u8; 24] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 24];
+    for (i, slot) in out[..16].iter_mut().enumerate() {
+        *slot = HEX[((hi >> (60 - i * 4)) & 0xF) as usize];
+    }
+    for (i, slot) in out[16..24].iter_mut().enumerate() {
+        *slot = HEX[((lo >> (28 - i * 4)) & 0xF) as usize];
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SmallPort {
+    buf: [u8; 5],
+    len: u8,
+}
+
+impl SmallPort {
+    const EMPTY: SmallPort = SmallPort { buf: [0; 5], len: 0 };
+
+    #[inline]
+    fn from_u16(mut v: u16) -> SmallPort {
+        let mut buf = [0u8; 5];
+        let mut n = 0usize;
+        if v == 0 {
+            buf[0] = b'0';
+            n = 1;
+        } else {
+            while v > 0 {
+                buf[n] = b'0' + (v % 10) as u8;
+                v /= 10;
+                n += 1;
+            }
+            buf[..n].reverse();
+        }
+        SmallPort { buf, len: n as u8 }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> Option<&[u8]> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(&self.buf[..self.len as usize])
+        }
+    }
+}
+
+pub(crate) struct TimeFields {
+    epoch_buf: [u8; 20],
+    epoch_len: u8,
+    year_buf: [u8; 12],
+    year_len: u8,
+    mon: [u8; 2],
+    day: [u8; 2],
+    hour: [u8; 2],
+    min: [u8; 2],
+    sec: [u8; 2],
+    wday: [u8; 1],
+    time: [u8; 8],
+}
+
+fn fmt_u64_buf<const N: usize>(mut v: u64) -> ([u8; N], u8) {
+    let mut buf = [0u8; N];
+    let mut n = 0usize;
+    if v == 0 {
+        buf[0] = b'0';
+        return (buf, 1);
+    }
+    while v > 0 && n < N {
+        buf[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    buf[..n].reverse();
+    (buf, n as u8)
+}
+
+fn fmt_i64_buf<const N: usize>(v: i64) -> ([u8; N], u8) {
+    if v >= 0 {
+        return fmt_u64_buf(v as u64);
+    }
+    let (digits, dlen) = fmt_u64_buf::<N>(v.unsigned_abs());
+    let mut buf = [0u8; N];
+    buf[0] = b'-';
+    let copy = (dlen as usize).min(N - 1);
+    buf[1..1 + copy].copy_from_slice(&digits[..copy]);
+    (buf, (copy + 1) as u8)
+}
+
+#[inline]
+fn two_digits(v: u32) -> [u8; 2] {
+    [b'0' + ((v / 10) % 10) as u8, b'0' + (v % 10) as u8]
+}
+
+impl TimeFields {
+    fn from_epoch(epoch: u64) -> TimeFields {
+        let (y, mo, d, h, mi, s, wd) = civil(epoch);
+        let (epoch_buf, epoch_len) = fmt_u64_buf(epoch);
+        let (year_buf, year_len) = fmt_i64_buf(y);
+        let mon = two_digits(mo);
+        let day = two_digits(d);
+        let hour = two_digits(h);
+        let min = two_digits(mi);
+        let sec = two_digits(s);
+        let wday = [b'0' + (wd % 10) as u8];
+        let time = [hour[0], hour[1], b':', min[0], min[1], b':', sec[0], sec[1]];
+        TimeFields {
+            epoch_buf,
+            epoch_len,
+            year_buf,
+            year_len,
+            mon,
+            day,
+            hour,
+            min,
+            sec,
+            wday,
+            time,
+        }
+    }
+
+    fn field(&self, k: VarKind) -> Option<&[u8]> {
+        Some(match k {
+            VarKind::TimeEpoch => &self.epoch_buf[..self.epoch_len as usize],
+            VarKind::TimeYear => &self.year_buf[..self.year_len as usize],
+            VarKind::TimeMon => &self.mon,
+            VarKind::TimeDay => &self.day,
+            VarKind::TimeHour => &self.hour,
+            VarKind::TimeMin => &self.min,
+            VarKind::TimeSec => &self.sec,
+            VarKind::TimeWday => &self.wday,
+            VarKind::Time => &self.time,
+            _ => return None,
+        })
+    }
+}
+
+struct RecycledTx {
+    single: Vec<Option<Cow<'static, [u8]>>>,
+    colls: Vec<Coll>,
+    tcache: HashMap<(u8, u32, u32), crate::eval::Cached, crate::eval::FxBuild>,
+}
+
+thread_local! {
+    static TX_POOL: RefCell<Vec<RecycledTx>> = const { RefCell::new(Vec::new()) };
+}
+
 pub(crate) struct TxData {
-    pub single: Vec<Option<Vec<u8>>>,
+    pub single: Vec<Option<Cow<'static, [u8]>>>,
     pub colls: Vec<Coll>,
     pub tx: BTreeMap<Vec<u8>, Vec<u8>>,
     pub pcolls: PColls,
     pub start: Instant,
+    pub tx_id: [u8; 24],
+    pub epoch: u64,
+    pub time_fields: OnceLock<TimeFields>,
+    pub remote_port: SmallPort,
+    pub server_port: SmallPort,
     /// Buffered request body. `REQUEST_BODY` aliases
     /// `req_body[..req_body_inspect]` instead of cloning it; the flag says
     /// whether the variable is populated at all (processor semantics and
@@ -59,9 +242,32 @@ pub(crate) struct TxData {
     pub response_body_var: bool,
 }
 
+impl TxData {
+    #[inline]
+    pub(crate) fn scalar_slice(&self, k: VarKind) -> Option<&[u8]> {
+        match k {
+            VarKind::UniqueId => Some(&self.tx_id),
+            VarKind::RemotePort => self.remote_port.as_slice(),
+            VarKind::ServerPort => self.server_port.as_slice(),
+            VarKind::TimeEpoch
+            | VarKind::TimeYear
+            | VarKind::TimeMon
+            | VarKind::TimeDay
+            | VarKind::TimeHour
+            | VarKind::TimeMin
+            | VarKind::TimeSec
+            | VarKind::TimeWday
+            | VarKind::Time => self
+                .time_fields
+                .get_or_init(|| TimeFields::from_epoch(self.epoch))
+                .field(k),
+            _ => self.single[k as usize].as_deref(),
+        }
+    }
+}
+
 pub struct Transaction {
     pub(crate) waf: Arc<WafInner>,
-    pub(crate) id: String,
     pub(crate) engine: EngineMode,
     pub(crate) req_body_access: bool,
     pub(crate) req_body_limit: usize,
@@ -70,7 +276,7 @@ pub struct Transaction {
     pub(crate) forced_processor: Option<BodyProcessor>,
     pub(crate) force_body_var: bool,
     pub(crate) audit_engine: AuditMode,
-    pub(crate) audit_parts: String,
+    pub(crate) audit_parts: Option<String>,
     pub(crate) removed: Vec<RuleSelector>,
     pub(crate) removed_targets: Vec<(RuleSelector, VarKind, Option<Selector>)>,
     pub(crate) data: TxData,
@@ -138,18 +344,46 @@ pub(crate) fn civil(epoch: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
 
 impl Transaction {
     pub(crate) fn new(waf: Arc<WafInner>) -> Transaction {
-        let n = waf.counter.fetch_add(1, Ordering::Relaxed);
+        let n = next_tx_seq();
         let mut z = waf.nonce ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        let id = format!("{:016x}{:08x}", z ^ (z >> 31), n as u32);
+        let tx_id = format_tx_id(z ^ (z >> 31), n as u32);
         let c = &waf.config;
-        let mut data = TxData {
-            single: vec![None; NUM_VARS],
-            colls: vec![Vec::new(); NUM_VARS],
+        let (mut single, colls, tcache) = TX_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .map(|r| (r.single, r.colls, r.tcache))
+            .unwrap_or_else(|| (vec![None; NUM_VARS], vec![Vec::new(); NUM_VARS], HashMap::default()));
+        if c.web_app_id.is_empty() {
+            single[VarKind::WebAppId as usize] = Some(Cow::Borrowed(b""));
+        } else {
+            single[VarKind::WebAppId as usize] = Some(Cow::Owned(c.web_app_id.as_bytes().to_vec()));
+        }
+        single[VarKind::ReqbodyError as usize] = Some(Cow::Borrowed(b"0"));
+        single[VarKind::ReqbodyProcessorError as usize] = Some(Cow::Borrowed(b"0"));
+        single[VarKind::UrlencodedError as usize] = Some(Cow::Borrowed(b"0"));
+        single[VarKind::UriParseError as usize] = Some(Cow::Borrowed(b"0"));
+        single[VarKind::InboundDataError as usize] = Some(Cow::Borrowed(b"0"));
+        single[VarKind::OutboundDataError as usize] = Some(Cow::Borrowed(b"0"));
+        single[VarKind::ArgumentsLimitReached as usize] = Some(Cow::Borrowed(b"0"));
+        single[VarKind::ArgsCombinedSize as usize] = Some(Cow::Borrowed(b"0"));
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let data = TxData {
+            single,
+            colls,
             tx: BTreeMap::new(),
             pcolls: HashMap::new(),
             start: Instant::now(),
+            tx_id,
+            epoch,
+            time_fields: OnceLock::new(),
+            remote_port: SmallPort::EMPTY,
+            server_port: SmallPort::EMPTY,
             req_body: Vec::new(),
             req_body_inspect: 0,
             request_body_var: false,
@@ -157,31 +391,6 @@ impl Transaction {
             resp_body_inspect: 0,
             response_body_var: false,
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let (y, mo, d, h, mi, s, wd) = civil(now);
-        let set = |data: &mut TxData, k: VarKind, v: String| data.single[k as usize] = Some(v.into_bytes());
-        set(&mut data, VarKind::UniqueId, id.clone());
-        set(&mut data, VarKind::TimeEpoch, now.to_string());
-        set(&mut data, VarKind::TimeYear, y.to_string());
-        set(&mut data, VarKind::TimeMon, format!("{mo:02}"));
-        set(&mut data, VarKind::TimeDay, format!("{d:02}"));
-        set(&mut data, VarKind::TimeHour, format!("{h:02}"));
-        set(&mut data, VarKind::TimeMin, format!("{mi:02}"));
-        set(&mut data, VarKind::TimeSec, format!("{s:02}"));
-        set(&mut data, VarKind::TimeWday, wd.to_string());
-        set(&mut data, VarKind::Time, format!("{h:02}:{mi:02}:{s:02}"));
-        set(&mut data, VarKind::WebAppId, c.web_app_id.clone());
-        set(&mut data, VarKind::ReqbodyError, "0".into());
-        set(&mut data, VarKind::ReqbodyProcessorError, "0".into());
-        set(&mut data, VarKind::UrlencodedError, "0".into());
-        set(&mut data, VarKind::UriParseError, "0".into());
-        set(&mut data, VarKind::InboundDataError, "0".into());
-        set(&mut data, VarKind::OutboundDataError, "0".into());
-        set(&mut data, VarKind::ArgumentsLimitReached, "0".into());
-        set(&mut data, VarKind::ArgsCombinedSize, "0".into());
         Transaction {
             engine: c.engine,
             req_body_access: c.request_body_access,
@@ -189,13 +398,13 @@ impl Transaction {
             resp_body_access: c.response_body_access,
             resp_body_limit: c.response_body_limit,
             audit_engine: c.audit_engine,
-            audit_parts: c.audit_parts.clone(),
+            audit_parts: None,
             forced_processor: None,
             force_body_var: false,
             removed: Vec::new(),
             removed_targets: Vec::new(),
             data,
-            tcache: HashMap::default(),
+            tcache,
             tcache_bytes: 0,
             req_body_overflow: false,
             resp_body_overflow: false,
@@ -222,13 +431,48 @@ impl Transaction {
             client: (String::new(), 0),
             server: (String::new(), 0),
             resp_status: 0,
-            id,
             waf,
         }
     }
 
     fn set(&mut self, k: VarKind, v: impl Into<Vec<u8>>) {
-        self.data.single[k as usize] = Some(v.into());
+        self.data.single[k as usize] = Some(Cow::Owned(v.into()));
+    }
+
+    fn set_static(&mut self, k: VarKind, v: &'static [u8]) {
+        self.data.single[k as usize] = Some(Cow::Borrowed(v));
+    }
+
+    #[inline]
+    pub(crate) fn audit_parts_str(&self) -> &str {
+        self.audit_parts.as_deref().unwrap_or(&self.waf.config.audit_parts)
+    }
+
+    fn recycle_buffers(&mut self) {
+        let mut single = std::mem::take(&mut self.data.single);
+        let mut colls = std::mem::take(&mut self.data.colls);
+        let mut tcache = std::mem::take(&mut self.tcache);
+        if single.len() != NUM_VARS || colls.len() != NUM_VARS {
+            return;
+        }
+        let _ = TX_POOL.try_with(|p| {
+            let mut pool = p.borrow_mut();
+            if pool.len() >= 4 {
+                return;
+            }
+            single.fill(None);
+            for c in &mut colls {
+                c.clear();
+                if c.capacity() > 32 {
+                    c.shrink_to(32);
+                }
+            }
+            tcache.clear();
+            if tcache.capacity() > 256 {
+                tcache.shrink_to(256);
+            }
+            pool.push(RecycledTx { single, colls, tcache });
+        });
     }
 
     pub(crate) fn anomaly(&mut self, name: &str) {
@@ -239,7 +483,7 @@ impl Transaction {
     }
 
     pub fn id(&self) -> &str {
-        &self.id
+        std::str::from_utf8(&self.data.tx_id).unwrap_or("")
     }
     pub fn interruption(&self) -> Option<&Interruption> {
         self.interruption.as_ref()
@@ -280,7 +524,7 @@ impl Transaction {
                 Some(&self.data.resp_body[..self.data.resp_body_inspect])
             }
             VarKind::RequestBody | VarKind::ResponseBody => None,
-            k => self.data.single[k as usize].as_deref(),
+            k => self.data.scalar_slice(k),
         }
     }
 
@@ -448,29 +692,51 @@ impl Transaction {
         self.server = (server_ip.to_string(), server_port);
         self.set(VarKind::RemoteAddr, client_ip);
         self.set(VarKind::RemoteHost, client_ip);
-        self.set(VarKind::RemotePort, client_port.to_string());
+        self.data.remote_port = SmallPort::from_u16(client_port);
         self.set(VarKind::ServerAddr, server_ip);
-        self.set(VarKind::ServerPort, server_port.to_string());
+        self.data.server_port = SmallPort::from_u16(server_port);
     }
 
     /// Sets the request line. Never fails: malformed targets are still split
     /// and flagged (URI_PARSE_ERROR / PARSER_ANOMALIES).
     pub fn process_uri(&mut self, uri: &[u8], method: &str, protocol: &str) {
         let t = body::parse_target(uri);
-        self.set(VarKind::RequestMethod, method);
-        self.set(VarKind::RequestProtocol, protocol);
-        let mut line = method.as_bytes().to_vec();
+        match method {
+            "GET" => self.set_static(VarKind::RequestMethod, b"GET"),
+            "POST" => self.set_static(VarKind::RequestMethod, b"POST"),
+            "HEAD" => self.set_static(VarKind::RequestMethod, b"HEAD"),
+            "PUT" => self.set_static(VarKind::RequestMethod, b"PUT"),
+            "DELETE" => self.set_static(VarKind::RequestMethod, b"DELETE"),
+            "PATCH" => self.set_static(VarKind::RequestMethod, b"PATCH"),
+            "OPTIONS" => self.set_static(VarKind::RequestMethod, b"OPTIONS"),
+            _ => self.set(VarKind::RequestMethod, method),
+        }
+        match protocol {
+            "HTTP/1.1" => self.set_static(VarKind::RequestProtocol, b"HTTP/1.1"),
+            "HTTP/1.0" => self.set_static(VarKind::RequestProtocol, b"HTTP/1.0"),
+            "HTTP/2.0" => self.set_static(VarKind::RequestProtocol, b"HTTP/2.0"),
+            "HTTP/2" => self.set_static(VarKind::RequestProtocol, b"HTTP/2"),
+            "HTTP/3.0" => self.set_static(VarKind::RequestProtocol, b"HTTP/3.0"),
+            "HTTP/3" => self.set_static(VarKind::RequestProtocol, b"HTTP/3"),
+            _ => self.set(VarKind::RequestProtocol, protocol),
+        }
+        let mut line = Vec::with_capacity(method.len() + uri.len() + protocol.len() + 2);
+        line.extend_from_slice(method.as_bytes());
         line.push(b' ');
         line.extend_from_slice(uri);
         line.push(b' ');
         line.extend_from_slice(protocol.as_bytes());
         self.set(VarKind::RequestLine, line);
         self.set(VarKind::RequestUriRaw, uri);
-        let mut ru = t.path.clone();
-        if t.has_query {
+        let ru = if t.has_query {
+            let mut ru = Vec::with_capacity(t.path.len() + 1 + t.query.len());
+            ru.extend_from_slice(&t.path);
             ru.push(b'?');
             ru.extend_from_slice(&t.query);
-        }
+            ru
+        } else {
+            t.path.clone()
+        };
         self.set(VarKind::RequestUri, ru);
         // REQUEST_FILENAME/BASENAME/PATH_INFO are URL-decoded (ModSecurity
         // semantics); REQUEST_URI above stays raw.
@@ -478,7 +744,11 @@ impl Transaction {
         self.set(VarKind::RequestBasename, body::basename(&decoded_path));
         self.set(VarKind::RequestFilename, decoded_path.clone());
         self.set(VarKind::PathInfo, decoded_path.clone());
-        self.set(VarKind::QueryString, t.query.clone());
+        if t.query.is_empty() {
+            self.set_static(VarKind::QueryString, b"");
+        } else {
+            self.set(VarKind::QueryString, t.query.clone());
+        }
         if t.control_chars {
             self.set(VarKind::UriParseError, "1");
             self.anomaly("uri_control_chars");
@@ -1379,13 +1649,13 @@ impl Transaction {
 
     /// Builds the JSON audit record (also used by the CLI).
     pub fn audit_json(&self) -> String {
-        let parts = self.audit_parts.as_str();
+        let parts = self.audit_parts_str();
         let secrets = if self.has_sanitize() {
             self.secrets()
         } else {
             Vec::new()
         };
-        let g = |k: VarKind| self.data.single[k as usize].clone().unwrap_or_default();
+        let g = |k: VarKind| self.data.scalar_slice(k).unwrap_or_default().to_vec();
         let headers = |k: VarKind, names: &[Vec<u8>]| {
             let items: Vec<String> = self.data.colls[k as usize]
                 .iter()
@@ -1529,7 +1799,7 @@ impl Transaction {
             .raw(
                 "transaction",
                 &Obj::new()
-                    .str("id", self.id.as_bytes())
+                    .str("id", &self.data.tx_id)
                     .str("timestamp", &g(VarKind::TimeEpoch))
                     .str("client_ip", self.client.0.as_bytes())
                     .num("client_port", self.client.1 as i64)
@@ -1674,7 +1944,7 @@ impl Transaction {
                     " [hostname \"{}\"] [uri \"{}\"] [unique_id \"{}\"]",
                     esc(&host, 256),
                     esc(&uri, 2048),
-                    self.id
+                    self.id()
                 ));
                 l
             })
@@ -1828,5 +2098,6 @@ impl Drop for Transaction {
         if !self.done[5] && (self.done[1] || self.interruption.is_some()) {
             self.process_logging();
         }
+        self.recycle_buffers();
     }
 }

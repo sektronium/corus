@@ -82,13 +82,20 @@ denominator is not a claim of this project.
   continuous adversarial traffic. Linear-time regex and budgets bound
   known abuse classes; they do not prove the absence of any slow
   path.
+- Engine hot-path A/B (2026-12-17, `rules/corus-baseline.conf`, 29
+  rules, 40,000 synthetic requests, 3 interleaved rounds vs. `d15b01c`,
+  WSL2 Intel i5-1145G7): throughput +15.0% (1t), +18.7% (4t), +16.8%
+  (8t); `regex_bench` (200,000 ops) -18.1% with prefilter and -44.6%
+  (1.80x) on pure DFA. Full 640-rule CRS v4 latency was not
+  re-measured in this round.
 
 ## Proxy and resources
 
 - **A slow body occupies a worker.** The `body_min_rate` mitigation
-  is opt-in and **disabled by default**; without enabling it and
-  calibrating the rate, a client that sends the body slowly holds a
-  worker until the applicable deadlines.
+  (exposed in `corus proxy` via `--body-min-rate`) is opt-in and
+  **disabled by default**; without enabling it and calibrating the
+  rate, a client that sends the body slowly holds a worker until the
+  applicable deadlines.
 - Memory, time, and size limits are protective ceilings, not an
   availability guarantee under every attack pattern. Saturation of
   connections, workers, or the machine remains possible outside the
@@ -99,14 +106,14 @@ denominator is not a claim of this project.
 
 ## Build and CI
 
-- Requires Rust ≥ 1.80. The MSRV 1.80 CI is written but **has not yet
-  run in public CI/outside the local environment**. Until then,
-  1.80 compatibility is a locally verified intention, not a CI
-  result.
-- The measured suite is **236/236** (`cargo test --release`), with
-  clippy `-D warnings` and fmt clean in the measurement environment.
-  This does not cover every platform, architecture, or toolchain
-  version.
+- Requires Rust ≥ 1.80. Both MSRV 1.80 (`cargo test --release --locked`)
+  and stable (`fmt`, `clippy -D warnings`, `test`) run in public GitHub
+  Actions on `ubuntu-latest` (verified green since 2026-12-17).
+- The measured suite is **241/241** (`cargo test --release --locked`),
+  with `clippy --release --all-targets --locked -- -D warnings`, `fmt`
+  clean, and zero `unwrap()`/`expect()`/`panic!()`/`unreachable!()`
+  calls in production `src/`. This still does not cover every platform,
+  architecture, or toolchain version.
 
 ## What we do not claim
 

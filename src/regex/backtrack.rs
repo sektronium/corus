@@ -443,7 +443,7 @@ pub fn search_capped(
                         greedy,
                         next,
                     } => (set, min, max, greedy, next),
-                    _ => unreachable!(),
+                    _ => return Ok(None),
                 };
                 let entry = fr.pos as usize;
                 let Some(run) = run_len(prog, input, set, entry, max, &mut runs, &mut run_bytes, &mut res)? else {
