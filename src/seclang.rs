@@ -387,6 +387,9 @@ impl Parser {
             "secauditlogrelevantstatus",
             "seccollectiontimeout",
             "coruscollectionmaxrecords",
+            "coruspersistnoidentity",
+            "corustransformgrowthlimit",
+            "corusxmlcommentsastext",
             "seccomponentsignature",
             "secwebappid",
             "secruleremovebytag",
@@ -594,6 +597,24 @@ impl Parser {
                     ));
                 }
                 c.collection_max_records = n
+            }
+            "corusxmlcommentsastext" => c.xml_comments_as_text = on_off(arg(0)?)?,
+            "corustransformgrowthlimit" => {
+                let n = size(arg(0)?)?;
+                if n == 0 || n > crate::transforms::MAX_CHAIN_GROWTH_LIMIT {
+                    return Err(format!(
+                        "CorusTransformGrowthLimit {n} out of range (1..={})",
+                        crate::transforms::MAX_CHAIN_GROWTH_LIMIT
+                    ));
+                }
+                c.transform_growth_limit = n
+            }
+            "coruspersistnoidentity" => {
+                c.persist_no_identity_block = match arg(0)?.to_ascii_lowercase().as_str() {
+                    "transient" => false,
+                    "block" => true,
+                    o => return Err(format!("CorusPersistNoIdentity expects Transient or Block, got {o}")),
+                }
             }
             "seccomponentsignature" => c.component_signatures.push(arg(0)?.to_string()),
             "secwebappid" => c.web_app_id = arg(0)?.to_string(),

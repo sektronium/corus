@@ -306,12 +306,26 @@ fn c05_user_auto_inits_from_auth_session_without_id_is_loud() {
     }
     let (p1, _, _) = run(&w, "GET", b"/login", auth, b"");
     assert_eq!(p1.unwrap().status, 429);
-    // No identity at all (session/user): loud fail-closed, never a
-    // silently dead counter and never a shared bucket.
+    // No identity at all (session/user): never a shared bucket and never
+    // silent (anomaly). Default: a transient per-transaction collection
+    // (the request passes; nothing is persisted, so no client can reach
+    // another's counter). `CorusPersistNoIdentity Block` keeps the loud
+    // fail-closed behavior.
     for coll in ["session", "user"] {
         let w = counter_waf(coll, false);
+        for _ in 0..6 {
+            let (p1, _, tx) = get(&w, b"/login");
+            assert!(p1.is_none(), "{coll} without identity must not block: {p1:?}");
+            assert!(anomalies(&tx).contains(&"persist_not_initialized".into()), "{coll}");
+        }
+        let upper = coll.to_ascii_uppercase();
+        let w = waf(&format!(
+            "CorusPersistNoIdentity Block\n\
+             SecAction \"id:1,phase:1,pass,nolog,setvar:{coll}.hits=+1\"\n\
+             SecRule {upper}:HITS \"@gt 3\" \"id:2,phase:1,deny,status:429\""
+        ));
         let (p1, _, tx) = get(&w, b"/login");
-        let it = p1.unwrap_or_else(|| panic!("{coll} without identity silently passed"));
+        let it = p1.unwrap_or_else(|| panic!("{coll} Block mode silently passed"));
         assert_eq!(it.status, 400, "{coll}: {it:?}");
         assert!(anomalies(&tx).contains(&"persist_not_initialized".into()), "{coll}");
     }

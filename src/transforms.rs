@@ -154,6 +154,23 @@ impl Transform {
     }
 }
 
+/// Why a checked transform refused: the transaction deadline ran out
+/// (transient -- the same request may succeed on retry) or the
+/// deterministic expansion cap was exceeded (the same request exceeds
+/// it on every retry). The evaluator answers those differently
+/// (503 vs 403), so they must not share one error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckedError {
+    Timeout,
+    CapExceeded,
+}
+
+impl From<crate::budget::Timeout> for CheckedError {
+    fn from(_: crate::budget::Timeout) -> CheckedError {
+        CheckedError::Timeout
+    }
+}
+
 /// Absolute ceiling on one checked transform output. A single expansive
 /// step (hexEncode of a 40 MiB value) must be refused *before* it
 /// allocates, not discovered after the copy: the deadline check alone
@@ -165,9 +182,13 @@ pub const MAX_TRANSFORM_OUTPUT: usize = 64 << 20;
 /// chains, and the absolute ceiling above). Repeated hexEncode /
 /// urlEncode / base64Encode in a rule is exponential growth from a
 /// small attacker-controlled value; past the cap the chain fails
-/// closed with the same budget error the evaluator already treats as
-/// inconclusive/block, instead of materializing the expansion.
+/// closed instead of materializing the expansion. This is the default
+/// of `CorusTransformGrowthLimit`, for rulesets whose legitimate chains
+/// grow large values further.
 pub const MAX_CHAIN_GROWTH: usize = 32;
+/// Upper bound accepted by `CorusTransformGrowthLimit` (the absolute
+/// ceiling [`MAX_TRANSFORM_OUTPUT`] applies regardless).
+pub const MAX_CHAIN_GROWTH_LIMIT: usize = 4096;
 pub const MIN_CHAIN_OUTPUT: usize = 1 << 20;
 
 impl Transform {
@@ -198,22 +219,27 @@ impl Transform {
     /// Like [`Transform::apply`], but a large input is never transformed
     /// past the transaction deadline: expiry before or after the (linear)
     /// pass is reported instead of silently finishing the work. An
-    /// output past [`MAX_TRANSFORM_OUTPUT`] is refused up front with
-    /// the same budget error (fail-closed).
+    /// output past [`MAX_TRANSFORM_OUTPUT`] is refused up front
+    /// (fail-closed).
     pub fn apply_checked<'a>(&self, input: &'a [u8]) -> Result<Cow<'a, [u8]>, crate::budget::Timeout> {
+        self.apply_capped(input, MAX_TRANSFORM_OUTPUT)
+            .map_err(|_| crate::budget::Timeout)
+    }
+
+    pub(crate) fn apply_checked_detailed<'a>(&self, input: &'a [u8]) -> Result<Cow<'a, [u8]>, CheckedError> {
         self.apply_capped(input, MAX_TRANSFORM_OUTPUT)
     }
 
-    fn apply_capped<'a>(&self, input: &'a [u8], cap: usize) -> Result<Cow<'a, [u8]>, crate::budget::Timeout> {
+    fn apply_capped<'a>(&self, input: &'a [u8], cap: usize) -> Result<Cow<'a, [u8]>, CheckedError> {
         if self.max_output(input.len()) > cap {
-            return Err(crate::budget::Timeout);
+            return Err(CheckedError::CapExceeded);
         }
         if input.len() > 8192 {
             crate::budget::check()?;
         }
         let r = self.apply(input);
         if r.len() > cap {
-            return Err(crate::budget::Timeout);
+            return Err(CheckedError::CapExceeded);
         }
         if input.len() > 8192 {
             crate::budget::check()?;
@@ -245,11 +271,32 @@ pub fn apply_chain<'a>(chain: &[Transform], input: &'a [u8]) -> Cow<'a, [u8]> {
 /// expansive chain such as hexEncode repeated 20 times on a 1 KiB
 /// value fails closed at the cap instead of materializing 1 GiB.
 pub fn apply_chain_checked<'a>(chain: &[Transform], input: &'a [u8]) -> Result<Cow<'a, [u8]>, crate::budget::Timeout> {
+    apply_chain_checked_with(chain, input, MAX_CHAIN_GROWTH)
+}
+
+/// [`apply_chain_checked`] with an explicit growth factor
+/// (`CorusTransformGrowthLimit`).
+pub fn apply_chain_checked_with<'a>(
+    chain: &[Transform],
+    input: &'a [u8],
+    growth: usize,
+) -> Result<Cow<'a, [u8]>, crate::budget::Timeout> {
+    apply_chain_checked_detailed_with(chain, input, growth).map_err(|_| crate::budget::Timeout)
+}
+
+/// Detailed-error variant of [`apply_chain_checked_with`]: the cap and
+/// the deadline stay distinct so the evaluator can answer them
+/// differently (403 vs 503).
+pub(crate) fn apply_chain_checked_detailed_with<'a>(
+    chain: &[Transform],
+    input: &'a [u8],
+    growth: usize,
+) -> Result<Cow<'a, [u8]>, CheckedError> {
     // Never below the input itself: shrinking transforms on an
     // already-large value must keep working; only growth is capped.
     let cap = input
         .len()
-        .saturating_mul(MAX_CHAIN_GROWTH)
+        .saturating_mul(growth.max(1))
         .clamp(MIN_CHAIN_OUTPUT, MAX_TRANSFORM_OUTPUT)
         .max(input.len());
     let mut cur: Cow<'a, [u8]> = Cow::Borrowed(input);

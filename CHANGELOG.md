@@ -69,6 +69,55 @@
   mode, matching the library default); passing them through is the
   explicit `--trusted-chain` opt-in.
 
+### Merge review (2026-12-17, against `de742cb`)
+- `@detectXSS` is linear again: every `<tag` inside an unclosed tag
+  restarted an attribute scan to the end of the input (64 KiB of `<a `
+  3.2 s, 256 KiB 55.5 s; with the default budget each such request
+  burned 1 s of CPU and ended in 503). Attribute scans now share a
+  memo keyed by position, tag class and `<link>` flags (exact: a
+  `<link>`/`<form>`/`<base>`/`<meta>` scan never stops where an
+  ordinary tag's scan passed), inactive until the scans have re-read
+  the input once, so small payloads pay nothing (no allocation).
+  256 KiB of any of 16 hostile patterns: 3–14 ms. Verdicts identical
+  to `de742cb` on 1,200,000 random markup cases.
+- Aho-Corasick (`@pm`, regex literal prefilter): states renumbered so
+  a match is one compare on the load chain (no flag masking), short
+  values take a plain loop, and root skipping gives up after a few
+  short skips per 8 KiB chunk (dense text stopped paying a probe per
+  starter byte); values of any length are skipped when every starter
+  is a byte ordinary text rarely holds (`<`, `%`, `'`, ...). Versus
+  `de742cb` (108 points): short values 1.16–1.58x, long dense text
+  mean 1.95x, short values with rare starters mean 3.0x (up to 6.8x),
+  long values with rare starters at parity (mean 1.02x); differential
+  vs `de742cb`, the r4 automaton and a naive matcher: 320,000 cases,
+  0 divergences.
+- SESSION/USER (any persistent collection) without identity no longer
+  fails closed on every first visit: the collection is transient for
+  that transaction (never persisted, `persist_not_initialized`
+  anomaly kept). `CorusPersistNoIdentity Block` restores the old 400.
+  Fixed: `setsid`/`setuid`/`initcol` expanding to an empty key opened
+  one record shared by every such client (six anonymous requests ->
+  429 for every later first visit).
+- `CorusTransformGrowthLimit` (default 32, 1..4096; floor 1 MiB and
+  ceiling 64 MiB unchanged) lets rulesets with legitimate expansive
+  chains raise the fail-closed growth cap.
+- Dynamic-regex cache: random eviction instead of LRU (rotating 160
+  patterns through 128 slots: ~63% hits instead of 0%; 200: ~38%),
+  O(1) hits (no reordering memmove), running byte sums.
+- `CorusXmlCommentsAsText On` also offers XML comment/PI content under
+  `XML:/*`, so CRS-style rules alone inspect it (default off: exact
+  XPath semantics, content under `//comment()`/
+  `//processing-instruction()` with an anomaly).
+- Re-verified: full regex differential vs Go `regexp` (322,200
+  cases, 4 generators; the only 2 divergences are a Go `regexp/syntax` factoring bug
+  that treats `(?i:a)` and `A` as the same prefix -- CORUS agrees with
+  Python `re`), CRS ids and scores identical to `de742cb` on 535
+  cases x PL1/PL4; suite **319/319** + 3 ignored on the integrated tree (review +
+  VM candidates), clippy/fmt clean. Integration note: the transform
+  growth cap keeps the deterministic 403 answer (only the time
+  budget answers 503), and `CorusTransformGrowthLimit` raises that
+  same cap.
+
 ### Tests & Documentation
 - Added `tests/wave1_regressions.rs` and `tests/wave2_regressions.rs` (**241/241** tests passing under `cargo test --release --locked`).
 - Updated `README.md` and `LIMITATIONS.md` with public MSRV 1.80 CI verification status and measured A/B denominators.

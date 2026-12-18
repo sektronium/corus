@@ -25,7 +25,7 @@ reliability, and security — measured, not promised.
 
 | Measurement | Result |
 |---|---|
-| Automated test suite | **241/241** (`cargo test --release`), clippy `-D warnings` and fmt clean |
+| Automated test suite | **319/319** + 3 ignored benches (`cargo test --release --locked`, 2026-12-17), clippy `-D warnings` and fmt clean |
 | CRS v4, rule-by-rule harness | **5,261/5,265 raw (99.92%)**; 5,265/5,265 with documented overrides; remaining 4 are platform cases, zero real detection failures |
 | CRS v4, official go-ftw (dedicated CPU) | **5,336/5,340 raw (99.93%)**; 5,340/5,340 with overrides |
 | Full CRS benchmark (640 rules, 502 cases, dedicated CPU) | PL1 p50 **1.27 ms**; PL4 p50 **1.87 ms**; 502/502 cases evaluated; RSS 45–47 MiB |

@@ -674,16 +674,131 @@ fn check_tag_attr(
     }
 }
 
+/// Shared state of the attribute scans of one [`scan`] call.
+///
+/// Every `<tag` starts an attribute scan, also inside an earlier tag that
+/// never closed (`<a <a <a ...`), and each such scan ran to the end of
+/// the input: O(n^2) -- 64 KiB of `<a ` took ~3.6 s, 256 KiB about a
+/// minute (with the default 1 s budget, each such request burned 1 s of
+/// CPU and ended in 503). The state of a scan at the top of its loop is
+/// its position plus what [`check_tag_attr`] can still use: the tag
+/// class and, for `<link>`, the two flags it accumulates. A scan that
+/// finds something ends the whole detection, so a (state, position)
+/// already explored is known to lead to nothing: later scans stop there
+/// (exact). A linear work ceiling covers scans that never resynchronize
+/// (one long name run entered at every offset): past it, a tag starting
+/// inside a region an earlier scan already parsed gets no attribute scan
+/// of its own. Tag names, comments, declarations and `<style>` content
+/// are still checked at every `<`.
+///
+/// Ordinary markup never re-reads much, so the memo stays inactive (no
+/// allocation, one branch per attribute) until the scans have re-read
+/// the input once; small hostile payloads pay nothing for it.
+struct AttrMemo {
+    /// One bit plane per scan state, allocated on first use once active.
+    seen: Vec<u64>,
+    /// 1 + word offset of each state's plane in `seen`; 0 = none yet.
+    plane: [usize; 8],
+    words: usize,
+    active: bool,
+    work: usize,
+    reach: usize,
+}
+
+impl AttrMemo {
+    fn new(n: usize) -> AttrMemo {
+        AttrMemo {
+            seen: Vec::new(),
+            plane: [0; 8],
+            words: (n + 1).div_ceil(64),
+            active: false,
+            work: 0,
+            reach: 0,
+        }
+    }
+
+    /// True if `i` was already a loop top of an attribute scan in state
+    /// `key` (see [`attr_state`]) since the memo became active.
+    #[inline]
+    fn visit(&mut self, key: usize, i: usize) -> bool {
+        self.active && self.visit_active(key, i)
+    }
+
+    fn visit_active(&mut self, key: usize, i: usize) -> bool {
+        let base = match self.plane[key] {
+            0 => {
+                let b = self.seen.len();
+                self.seen.resize(b + self.words, 0);
+                self.plane[key] = b + 1;
+                b
+            }
+            p => p - 1,
+        };
+        let (w, b) = (base + i / 64, 1u64 << (i % 64));
+        let was = self.seen[w] & b != 0;
+        self.seen[w] |= b;
+        was
+    }
+
+    fn done(&mut self, start: usize, end: usize, n: usize) {
+        self.work += end.saturating_sub(start);
+        self.reach = self.reach.max(end);
+        if self.work > n + 1024 {
+            self.active = true;
+        }
+    }
+
+    /// Past the ceiling, a tag inside an already parsed region is skipped.
+    fn exhausted(&self, tag_start: usize, n: usize) -> bool {
+        tag_start < self.reach && self.work > 4 * n + 65_536
+    }
+}
+
+/// Memo key of an attribute scan: the tags [`check_tag_attr`] treats
+/// apart, and for `<link>` its two flags; every other tag behaves alike.
+#[inline]
+fn attr_state(tag: &[u8], rel_load: bool, href_risky: bool) -> usize {
+    match tag {
+        b"form" => 1,
+        b"base" => 2,
+        b"meta" => 3,
+        b"link" => 4 + usize::from(rel_load) + 2 * usize::from(href_risky),
+        _ => 0,
+    }
+}
+
 /// Checks attributes starting at s[i] (inside a tag named `tag`, empty
 /// when the input starts inside an attribute value). Returns a reason
 /// on detection.
-fn scan_attrs(s: &[u8], mut i: usize, tag: &[u8]) -> Result<Option<&'static str>, crate::budget::Timeout> {
+fn scan_attrs(
+    s: &[u8],
+    i: usize,
+    tag: &[u8],
+    memo: &mut AttrMemo,
+) -> Result<Option<&'static str>, crate::budget::Timeout> {
+    let mut end = i;
+    let r = scan_attrs_from(s, i, tag, memo, &mut end);
+    memo.done(i, end, s.len());
+    r
+}
+
+fn scan_attrs_from(
+    s: &[u8],
+    mut i: usize,
+    tag: &[u8],
+    memo: &mut AttrMemo,
+    end: &mut usize,
+) -> Result<Option<&'static str>, crate::budget::Timeout> {
     let mut ticker = crate::budget::Ticker::new(1024);
     let n = s.len();
     let mut rel_load = false;
     let mut href_risky = false;
     loop {
         ticker.tick()?;
+        *end = i;
+        if memo.visit(attr_state(tag, rel_load, href_risky), i) {
+            return Ok(None);
+        }
         while i < n && (is_space(s[i]) || s[i] == b'/' || s[i] == b'"' || s[i] == b'\'') {
             i += 1;
         }
@@ -766,6 +881,7 @@ fn scan(s: &[u8], ctx: Ctx) -> Result<Option<&'static str>, crate::budget::Timeo
     let mut ticker = crate::budget::Ticker::new(1024);
     let n = s.len();
     let mut i = 0;
+    let mut memo = AttrMemo::new(n);
     match ctx {
         Ctx::Data => {}
         Ctx::Dq | Ctx::Sq | Ctx::Unquoted => {
@@ -778,7 +894,7 @@ fn scan(s: &[u8], ctx: Ctx) -> Result<Option<&'static str>, crate::budget::Timeo
                 _ => find_space_or_gt(s),
             };
             let Some(end) = end else { return Ok(None) };
-            if let Some(r) = scan_attrs(s, end + 1, b"")? {
+            if let Some(r) = scan_attrs(s, end + 1, b"", &mut memo)? {
                 return Ok(Some(r));
             }
             i = end + 1;
@@ -865,8 +981,10 @@ fn scan(s: &[u8], ctx: Ctx) -> Result<Option<&'static str>, crate::budget::Timeo
         if base.len() <= 14 && table_contains(BAD_TAGS, base) {
             return Ok(Some("dangerous-tag"));
         }
-        if let Some(r) = scan_attrs(s, i, base)? {
-            return Ok(Some(r));
+        if !memo.exhausted(lt, n) {
+            if let Some(r) = scan_attrs(s, i, base, &mut memo)? {
+                return Ok(Some(r));
+            }
         }
         if base == b"style" {
             let end = match style_close_cache {

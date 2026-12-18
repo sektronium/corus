@@ -104,12 +104,31 @@ denominator is not a claim of this project.
   bodies may fall into a strict/rejection path instead of equivalent
   full inspection.
 
+## Configurable trade-offs
+
+- **Transform growth.** A transformation chain may grow a value at most
+  `CorusTransformGrowthLimit` times (default 32; floor 1 MiB, absolute
+  ceiling 64 MiB per step); past it the chain fails closed with 403
+  (the deterministic cap; only the time budget answers 503).
+  Legitimate chains that grow large values further need
+  the directive raised.
+- **Dynamic regex cache.** 128 compiled macro-built patterns per rule
+  (16 MiB charged). Rotations longer than that recompile part of the
+  time (random eviction: ~63% hits at 160 patterns, ~20% at 256).
+- **XML comments / processing instructions** are outside `XML:/*` by
+  default (exact XPath semantics, anomaly recorded); rules see them via
+  `XML://comment()` / `XML://processing-instruction()`, or under
+  `XML:/*` with `CorusXmlCommentsAsText On`.
+- **Persistent collections without identity** (SESSION/USER before
+  `setsid`/`setuid`, empty keys) are transient for the transaction and
+  never persisted; `CorusPersistNoIdentity Block` fails closed instead.
+
 ## Build and CI
 
 - Requires Rust ≥ 1.80. Both MSRV 1.80 (`cargo test --release --locked`)
   and stable (`fmt`, `clippy -D warnings`, `test`) run in public GitHub
   Actions on `ubuntu-latest` (verified green since 2026-12-17).
-- The measured suite is **241/241** (`cargo test --release --locked`),
+- The measured suite is **319/319** + 3 ignored benches (`cargo test --release --locked`, 2026-12-17),
   with `clippy --release --all-targets --locked -- -D warnings`, `fmt`
   clean, and zero `unwrap()`/`expect()`/`panic!()`/`unreachable!()`
   calls in production `src/`. This still does not cover every platform,

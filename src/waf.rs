@@ -101,6 +101,21 @@ pub struct Config {
     pub audit_relevant_status: Option<Arc<Regex>>,
     pub collection_timeout: u64,
     pub collection_max_records: usize,
+    /// SESSION/USER (or any persistent collection) used without an
+    /// identity: false (default, `CorusPersistNoIdentity Transient`) =
+    /// a per-transaction collection that is never persisted, with the
+    /// `persist_not_initialized` anomaly; true (`Block`) = inconclusive,
+    /// i.e. fail-closed (400 in strict mode).
+    pub persist_no_identity_block: bool,
+    /// CorusTransformGrowthLimit: how many times a transformation chain
+    /// may grow a value (floor 1 MiB, ceiling 64 MiB) before it fails
+    /// closed. Default 32.
+    pub transform_growth_limit: usize,
+    /// CorusXmlCommentsAsText: also expose XML comment and
+    /// processing-instruction content under `XML:/*` (default off: exact
+    /// XPath string-value; the content stays under `XML://comment()` and
+    /// `XML://processing-instruction()` with an anomaly).
+    pub xml_comments_as_text: bool,
     pub component_signatures: Vec<String>,
     pub web_app_id: String,
 }
@@ -136,6 +151,9 @@ impl Default for Config {
             audit_relevant_status: None,
             collection_timeout: 3600,
             collection_max_records: 100_000,
+            persist_no_identity_block: false,
+            transform_growth_limit: crate::transforms::MAX_CHAIN_GROWTH,
+            xml_comments_as_text: false,
             component_signatures: Vec::new(),
             web_app_id: "default".into(),
         }

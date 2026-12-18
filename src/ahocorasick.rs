@@ -5,14 +5,19 @@ pub struct AhoCorasick {
     classes: [u8; 256],
     nclasses: usize,
     /// Transition table with the next row's base offset precomputed
-    /// (`next_state * nclasses`), so the scan loop needs no multiply
-    /// and no separate output load per byte: bit 31 marks a row whose
-    /// state has output (pattern index recovered from `out` on match,
-    /// the cold path). Construction falls back to plain state ids --
-    /// flagged by `encoded == false` -- only if the table would not
-    /// fit under bit 31, which needs >2^31 entries.
+    /// (`next_state * nclasses`), states renumbered so the root is 0
+    /// and every state with output comes last: a state has output iff
+    /// its offset is `>= match_start`. The scan loop is one dependent
+    /// table load and one compare per byte -- no multiply, no flag to
+    /// mask off the load chain (the pattern index is read from `out`
+    /// only on a match, the cold path). Construction falls back to
+    /// plain state ids -- flagged by `encoded == false` -- only if the
+    /// table would not fit in 31 bits, which needs >2^31 entries.
     trans: Vec<u32>,
     encoded: bool,
+    match_start: usize,
+    /// Pattern index + 1 per state (encoded numbering when `encoded`),
+    /// 0 = no output.
     out: Vec<u32>,
     patterns: Vec<Vec<u8>>,
     /// Bytes whose transition out of the root state leaves the root or
@@ -27,7 +32,17 @@ pub struct AhoCorasick {
     starters: [u8; 8],
     nstarters: usize,
     starter_map: [bool; 256],
+    /// Some byte is a non-starter (otherwise no probe can ever skip).
+    skippable: bool,
+    /// Every starter is outside `[A-Za-z0-9 ]`: probes skip even short
+    /// values (`<`, `%`, `'`, `\0` prefilters).
+    rare_starters: bool,
 }
+
+/// A root-skip probe shorter than this is a miss (see `find_checked`).
+const SKIP_MIN: usize = 16;
+/// Misses in a row before the rest of a chunk runs the plain loop.
+const SKIP_MISSES: u32 = 4;
 
 impl AhoCorasick {
     /// Builds the automaton. Empty patterns are ignored.
@@ -115,21 +130,43 @@ impl AhoCorasick {
             }
         }
         let encoded = (n as u64) * (nclasses as u64) < (1u64 << 31);
+        let mut match_start = usize::MAX;
         if encoded {
-            for v in trans.iter_mut() {
-                let st = *v as usize;
-                *v = (st * nclasses) as u32 | if out[st] != 0 { 1 << 31 } else { 0 };
+            // Renumber: states without output first (the root has none,
+            // empty patterns being dropped, so it stays 0), then the
+            // match states; premultiply.
+            let mut order: Vec<usize> = (0..n).filter(|&u| out[u] == 0).collect();
+            let nonmatch = order.len();
+            order.extend((0..n).filter(|&u| out[u] != 0));
+            let mut new_id = vec![0usize; n];
+            for (i, &u) in order.iter().enumerate() {
+                new_id[u] = i;
             }
+            let mut ptrans = vec![0u32; n * nclasses];
+            let mut pout = vec![0u32; n];
+            for (i, &u) in order.iter().enumerate() {
+                for c in 0..nclasses {
+                    ptrans[i * nclasses + c] = (new_id[trans[u * nclasses + c] as usize] * nclasses) as u32;
+                }
+                pout[i] = out[u];
+            }
+            trans = ptrans;
+            out = pout;
+            match_start = nonmatch * nclasses;
         }
         AhoCorasick {
             classes,
             nclasses,
             trans,
             encoded,
+            match_start,
             out,
             patterns: pats,
             starters,
             nstarters,
+            skippable: nstarters < 256,
+            rare_starters: nstarters > 0
+                && (0..=255u8).all(|b| !starter_map[b as usize] || !(b.is_ascii_alphanumeric() || b == b' ')),
             starter_map,
         }
     }
@@ -150,72 +187,100 @@ impl AhoCorasick {
         if self.patterns.is_empty() {
             return Ok(None);
         }
+        if !self.encoded {
+            return self.find_checked_plain(hay);
+        }
+        // Premultiplied offset of the current state.
+        let mut s = 0usize;
+        // Typical arguments are short: one tight loop, no chunking and no
+        // skip probe (no budget check is due before byte 8191 anyway) --
+        // unless every starter is a byte ordinary text rarely holds, where
+        // even a short value is mostly skipped.
+        if hay.len() < 64 && !self.rare_starters {
+            return Ok(self.step(&mut s, hay));
+        }
         // Budget checked per chunk, not per byte; chunking does not
         // change which match is reported (first end wins, scanned
         // left to right either way). The first chunk is 8191 bytes so
         // checks land exactly where the old per-byte ticker put them:
         // before bytes 8191, 16383, ... -- never one byte later.
-        let mut base = 0usize; // row base (encoded) or state id (fallback)
+        let ms = self.match_start;
         let mut off = 0usize;
         let (first, rest) = hay.split_at(8191.min(hay.len()));
         for chunk in std::iter::once(first).chain(rest.chunks(8192)) {
             if off > 0 {
                 crate::budget::check()?;
             }
-            if self.encoded {
-                // Short chunks and dense-starter stretches use the
-                // plain loop: the skip probe costs more than it saves
-                // there. Consecutive zero-length root skips are the
-                // density signal; semantics are identical either way.
-                let mut j = 0usize;
-                if chunk.len() >= 64 {
-                    let mut dense = 0usize;
-                    while j < chunk.len() && dense <= 8 {
-                        if base == 0 {
-                            let skipped = self.skip_non_starters(&chunk[j..]);
-                            if skipped == 0 {
-                                dense += 1;
-                            } else {
-                                dense = 0;
-                                j += skipped;
-                                if j >= chunk.len() {
-                                    break;
-                                }
-                            }
-                        }
-                        // Consume the whole non-root stretch with the
-                        // plain iterator loop; only root visits pay
-                        // for the skip probe.
-                        let start = j;
-                        for (k, &b) in chunk[start..].iter().enumerate() {
-                            let v = self.trans[base + self.classes[b as usize] as usize];
-                            base = (v & !(1 << 31)) as usize;
-                            j = start + k + 1;
-                            if v >> 31 != 0 {
-                                let o = self.out[base / self.nclasses];
-                                return Ok(Some(((o - 1) as usize, off + j)));
-                            }
-                            if base == 0 {
-                                break;
-                            }
-                        }
+            // Root skipping pays off only where starter bytes are rare.
+            // A probe that skips fewer than SKIP_MIN bytes is a miss;
+            // after SKIP_MISSES misses in a row the rest of the chunk
+            // runs the plain loop (dense text pays at most a few probes
+            // per chunk). Semantics are identical either way: only root
+            // self-loops without output are skipped.
+            let mut j = 0usize;
+            let mut misses = if self.skippable { 0 } else { SKIP_MISSES };
+            'probe: while misses < SKIP_MISSES && j < chunk.len() {
+                if s == 0 {
+                    let k = self.skip_non_starters(&chunk[j..]);
+                    j += k;
+                    misses = if k < SKIP_MIN { misses + 1 } else { 0 };
+                    if j >= chunk.len() {
+                        break;
                     }
                 }
-                for (k, &b) in chunk[j..].iter().enumerate() {
-                    let v = self.trans[base + self.classes[b as usize] as usize];
-                    base = (v & !(1 << 31)) as usize;
-                    if v >> 31 != 0 {
-                        let o = self.out[base / self.nclasses];
-                        return Ok(Some(((o - 1) as usize, off + j + k + 1)));
+                // Step until the scan is back in the root.
+                let start = j;
+                for (k, &b) in chunk[start..].iter().enumerate() {
+                    s = self.trans[s + self.classes[b as usize] as usize] as usize;
+                    if s >= ms {
+                        return Ok(Some(((self.out[s / self.nclasses] - 1) as usize, off + start + k + 1)));
+                    }
+                    if s == 0 {
+                        j = start + k + 1;
+                        continue 'probe;
                     }
                 }
-            } else {
-                for (j, &b) in chunk.iter().enumerate() {
-                    base = self.trans[base * self.nclasses + self.classes[b as usize] as usize] as usize;
-                    let o = self.out[base];
-                    if o != 0 {
-                        return Ok(Some(((o - 1) as usize, off + j + 1)));
-                    }
+                j = chunk.len();
+            }
+            if let Some((p, e)) = self.step(&mut s, &chunk[j..]) {
+                return Ok(Some((p, off + j + e)));
+            }
+            off += chunk.len();
+        }
+        Ok(None)
+    }
+
+    /// Plain encoded loop over `bytes` from state offset `s`: the first
+    /// match as (pattern index, end offset within `bytes`).
+    #[inline(always)]
+    fn step(&self, s: &mut usize, bytes: &[u8]) -> Option<(usize, usize)> {
+        let ms = self.match_start;
+        let mut st = *s;
+        for (k, &b) in bytes.iter().enumerate() {
+            st = self.trans[st + self.classes[b as usize] as usize] as usize;
+            if st >= ms {
+                *s = st;
+                return Some(((self.out[st / self.nclasses] - 1) as usize, k + 1));
+            }
+        }
+        *s = st;
+        None
+    }
+
+    /// Fallback for tables too large to encode (plain state ids).
+    fn find_checked_plain(&self, hay: &[u8]) -> Result<Option<(usize, usize)>, crate::budget::Timeout> {
+        let mut st = 0usize;
+        let mut off = 0usize;
+        let (first, rest) = hay.split_at(8191.min(hay.len()));
+        for chunk in std::iter::once(first).chain(rest.chunks(8192)) {
+            if off > 0 {
+                crate::budget::check()?;
+            }
+            for (j, &b) in chunk.iter().enumerate() {
+                st = self.trans[st * self.nclasses + self.classes[b as usize] as usize] as usize;
+                let o = self.out[st];
+                if o != 0 {
+                    return Ok(Some(((o - 1) as usize, off + j + 1)));
                 }
             }
             off += chunk.len();

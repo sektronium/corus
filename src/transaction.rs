@@ -293,6 +293,10 @@ pub struct Transaction {
     guard_depth: u8,
     /// Set when an evaluation ran out of time inside a rule (checked by run_phase).
     pub(crate) budget_hit: bool,
+    /// A transform chain hit the deterministic expansion cap. Unlike
+    /// the time budget this is not transient, so it answers 403, not
+    /// the 503 that invites a retry which would fail identically.
+    pub(crate) transform_cap_hit: bool,
     /// Why some operator could not decide exactly (fails closed at end of phase).
     pub(crate) inconclusive: Option<String>,
     /// Approximate bytes held in TX (keys + values).
@@ -438,6 +442,7 @@ impl Transaction {
             cpu_used: std::time::Duration::ZERO,
             guard_depth: 0,
             budget_hit: false,
+            transform_cap_hit: false,
             inconclusive: None,
             tx_bytes: 0,
             header_count: 0,
@@ -655,6 +660,40 @@ impl Transaction {
             logdata: String::new(),
             severity: Some(2),
             tags: vec!["corus-budget".into()],
+            matched: Vec::new(),
+            disruptive: true,
+            file: String::new(),
+            line: 0,
+            log: true,
+        });
+        self.interruption = Some(it.clone());
+        Some(it)
+    }
+
+    /// A transform expansion cap was exceeded: deterministic for this
+    /// request and ruleset, so 403 (policy) rather than the budget's
+    /// 503. Fail-closed under the same conditions as the budget
+    /// (engine On + CorusFailMode Closed); DetectionOnly only records
+    /// the anomaly and stops evaluating, exactly like the budget.
+    pub(crate) fn transform_cap_exceeded(&mut self) -> Option<Interruption> {
+        self.transform_cap_hit = true;
+        self.anomaly("transform_expansion_limit");
+        if self.engine != EngineMode::On || !self.waf.config.fail_closed {
+            return None;
+        }
+        let it = Interruption {
+            rule_id: 0,
+            action: "deny",
+            status: 403,
+            data: "corus-transform-cap: transform expansion limit exceeded".into(),
+        };
+        self.matched_rules.push(MatchedRule {
+            id: 0,
+            phase: 0,
+            msg: "CORUS transform expansion limit exceeded".into(),
+            logdata: String::new(),
+            severity: Some(2),
+            tags: vec!["corus-transform-cap".into()],
             matched: Vec::new(),
             disruptive: true,
             file: String::new(),
@@ -1159,15 +1198,25 @@ impl Transaction {
         if !r.pis.is_empty() {
             self.anomaly("xml_processing_instruction");
         }
+        // CorusXmlCommentsAsText On: comment/PI content is also offered
+        // under XML:/*, so rules written for text content (the CRS
+        // attack rules) inspect it without per-rule target changes.
+        let as_text = self.waf.config.xml_comments_as_text;
         let c = &mut self.data.colls[VarKind::Xml as usize];
         c.push((b"/*".to_vec(), r.text));
         for a in r.attrs {
             c.push((b"//@*".to_vec(), a));
         }
         for a in r.comments {
+            if as_text {
+                c.push((b"/*".to_vec(), a.clone()));
+            }
             c.push((b"//comment()".to_vec(), a));
         }
         for a in r.pis {
+            if as_text {
+                c.push((b"/*".to_vec(), a.clone()));
+            }
             c.push((b"//processing-instruction()".to_vec(), a));
         }
         r.error

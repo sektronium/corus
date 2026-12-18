@@ -349,10 +349,16 @@ impl Transaction {
     /// record, SESSION/USER = the id established by setsid/setuid or auth).
     /// A `setvar:ip.hits=+1` without a preceding `initcol` used to be a
     /// silently dead counter: the write vanished and the rate-limit rule
-    /// behind it never fired. Now the counter counts. When no identity
-    /// exists (SESSION/USER with no id) there is no safe bucket to invent
-    /// -- a shared one would let one client exhaust another's counter --
-    /// so the action fails closed instead: anomaly + inconclusive.
+    /// behind it never fired. Now the counter counts.
+    ///
+    /// When no identity exists (SESSION/USER with no id, an empty key)
+    /// there is no safe bucket to invent -- a shared one would let one
+    /// client exhaust or read another's counter. The collection is then
+    /// transient: this transaction's own view, never persisted (see
+    /// [`Transaction::no_identity`]). It used to fail closed (400 in
+    /// strict mode) on every request without a session, i.e. on every
+    /// first visit, which bought nothing: a client can always present a
+    /// fresh id. `CorusPersistNoIdentity Block` restores that behavior.
     fn ensure_pcoll(&mut self, coll: VarKind) -> bool {
         if self.data.pcolls.contains_key(&coll) {
             return true;
@@ -379,17 +385,39 @@ impl Transaction {
                 self.data.pcolls.insert(coll, (k, snap));
                 true
             }
-            _ => {
-                self.anomaly("persist_not_initialized");
-                self.inconclusive.get_or_insert_with(|| {
-                    format!(
-                        "{} collection used without initcol and no identity to auto-initialize from",
-                        coll.name()
-                    )
-                });
-                false
-            }
+            _ => self.no_identity(coll),
         }
+    }
+
+    /// A persistent collection without identity: anomaly, then either a
+    /// transient collection (default; empty key = never persisted) or,
+    /// under `CorusPersistNoIdentity Block`, fail-closed (inconclusive).
+    fn no_identity(&mut self, coll: VarKind) -> bool {
+        self.anomaly("persist_not_initialized");
+        if self.waf.config.persist_no_identity_block {
+            self.inconclusive.get_or_insert_with(|| {
+                format!(
+                    "{} collection used without initcol and no identity to auto-initialize from",
+                    coll.name()
+                )
+            });
+            return false;
+        }
+        self.data.pcolls.insert(coll, (Vec::new(), BTreeMap::new()));
+        true
+    }
+
+    /// initcol / setsid / setuid. An empty key (`setsid:%{REQUEST_COOKIES.sid}`
+    /// on a request without the cookie) used to open one record shared by
+    /// every such client; it is a missing identity instead.
+    fn init_pcoll(&mut self, coll: VarKind, k: Vec<u8>) {
+        if k.is_empty() {
+            self.data.pcolls.remove(&coll);
+            self.no_identity(coll);
+            return;
+        }
+        let snap = self.waf.persist.load(coll, &k);
+        self.data.pcolls.insert(coll, (k, snap));
     }
 
     /// Auto-initializes every persistent collection a macro reads, so
@@ -420,6 +448,7 @@ impl Transaction {
         }
         let waf = &self.waf;
         let chain: &[Transform] = &waf.chains[rule.chain_id as usize];
+        let growth = waf.config.transform_growth_limit;
         let removed_targets: Vec<(VarKind, Option<Selector>)> = if self.removed_targets.is_empty() {
             Vec::new()
         } else {
@@ -510,9 +539,13 @@ impl Transaction {
                     // advance to the next distinct intermediate value
                     let mut advanced = false;
                     while step < chain.len() {
-                        let n = match chain[step].apply_checked(&cur) {
+                        let n = match chain[step].apply_checked_detailed(&cur) {
                             Ok(c) => c.into_owned(),
-                            Err(_) => {
+                            Err(crate::transforms::CheckedError::CapExceeded) => {
+                                self.transform_cap_hit = true;
+                                break 'items;
+                            }
+                            Err(crate::transforms::CheckedError::Timeout) => {
                                 self.budget_hit = true;
                                 break 'items;
                             }
@@ -538,7 +571,7 @@ impl Transaction {
                     match tcache.get(&key) {
                         Some(Cached::Same) => Val::B(it.value.as_ref()),
                         Some(Cached::Changed(a)) => Val::A(a.clone()),
-                        None => match crate::transforms::apply_chain_checked(chain, &it.value) {
+                        None => match crate::transforms::apply_chain_checked_detailed_with(chain, &it.value, growth) {
                             Ok(Cow::Borrowed(_)) => {
                                 tcache.insert(key, Cached::Same);
                                 Val::B(it.value.as_ref())
@@ -553,17 +586,25 @@ impl Transaction {
                                     Val::O(v)
                                 }
                             }
-                            Err(_) => {
+                            Err(crate::transforms::CheckedError::CapExceeded) => {
+                                self.transform_cap_hit = true;
+                                break;
+                            }
+                            Err(crate::transforms::CheckedError::Timeout) => {
                                 self.budget_hit = true;
                                 break;
                             }
                         },
                     }
                 }
-                (None, false) => match crate::transforms::apply_chain_checked(chain, &it.value) {
+                (None, false) => match crate::transforms::apply_chain_checked_detailed_with(chain, &it.value, growth) {
                     Ok(Cow::Borrowed(_)) => Val::B(it.value.as_ref()),
                     Ok(Cow::Owned(v)) => Val::O(v),
-                    Err(_) => {
+                    Err(crate::transforms::CheckedError::CapExceeded) => {
+                        self.transform_cap_hit = true;
+                        break;
+                    }
+                    Err(crate::transforms::CheckedError::Timeout) => {
                         self.budget_hit = true;
                         break;
                     }
@@ -729,7 +770,11 @@ impl Transaction {
                     self.tx_setvar(&n, *op, &v);
                 } else if self.ensure_pcoll(*coll) {
                     let (key, local) = self.data.pcolls.get_mut(coll).expect("ensured above");
-                    let (nv, rejected) = self.waf.persist.update_checked(*coll, key, &n, *op, &v);
+                    let (nv, rejected) = if key.is_empty() {
+                        transient_update(local, &n, *op, &v)
+                    } else {
+                        self.waf.persist.update_checked(*coll, key, &n, *op, &v)
+                    };
                     match nv {
                         Some(nv) => {
                             local.insert(n, nv);
@@ -751,7 +796,11 @@ impl Transaction {
                 let s = crate::operators::atoi(&self.data.expand(secs, Some(meta), phase)).max(0) as u64;
                 if self.ensure_pcoll(*coll) {
                     let (key, local) = self.data.pcolls.get_mut(coll).expect("ensured above");
-                    self.waf.persist.expire(*coll, key, &n, s);
+                    // A transient collection ends with the transaction:
+                    // only an immediate expiry is observable.
+                    if !key.is_empty() {
+                        self.waf.persist.expire(*coll, key, &n, s);
+                    }
                     if s == 0 {
                         local.remove(&n);
                     }
@@ -775,12 +824,16 @@ impl Transaction {
                     (Some(dec), Some(per)) => {
                         if self.ensure_pcoll(*coll) {
                             let (key, local) = self.data.pcolls.get_mut(coll).expect("ensured above");
-                            match self.waf.persist.deprecate(*coll, key, &n, dec, per) {
-                                Some(nv) => {
-                                    local.insert(n, nv);
-                                }
-                                None => {
-                                    local.remove(&n);
+                            // No period elapses within one transaction:
+                            // decay of a transient collection is a no-op.
+                            if !key.is_empty() {
+                                match self.waf.persist.deprecate(*coll, key, &n, dec, per) {
+                                    Some(nv) => {
+                                        local.insert(n, nv);
+                                    }
+                                    None => {
+                                        local.remove(&n);
+                                    }
                                 }
                             }
                         }
@@ -802,8 +855,7 @@ impl Transaction {
                     self.inconclusive
                         .get_or_insert_with(|| "persistent collection key too large".to_string());
                 }
-                let snap = self.waf.persist.load(*coll, &k);
-                self.data.pcolls.insert(*coll, (k, snap));
+                self.init_pcoll(*coll, k);
             }
             NdAction::SetUid(m) => {
                 let k = self.data.expand(m, Some(meta), phase);
@@ -813,8 +865,7 @@ impl Transaction {
                         .get_or_insert_with(|| "persistent collection key too large".to_string());
                 }
                 self.data.single[VarKind::UserId as usize] = Some(Cow::Owned(k.clone()));
-                let snap = self.waf.persist.load(VarKind::User, &k);
-                self.data.pcolls.insert(VarKind::User, (k, snap));
+                self.init_pcoll(VarKind::User, k);
             }
             NdAction::SetSid(m) => {
                 let k = self.data.expand(m, Some(meta), phase);
@@ -824,8 +875,7 @@ impl Transaction {
                         .get_or_insert_with(|| "persistent collection key too large".to_string());
                 }
                 self.data.single[VarKind::SessionId as usize] = Some(Cow::Owned(k.clone()));
-                let snap = self.waf.persist.load(VarKind::Session, &k);
-                self.data.pcolls.insert(VarKind::Session, (k, snap));
+                self.init_pcoll(VarKind::Session, k);
             }
             NdAction::Ctl(c) => match c {
                 Ctl::RuleEngine(m) => self.engine = *m,
@@ -873,12 +923,18 @@ impl Transaction {
                 // after an allow still has to finish inside it. It also
                 // never bypasses inconclusive evaluation: work that could
                 // not be decided exactly fails closed even here.
+                if self.transform_cap_hit {
+                    return self.transform_cap_exceeded();
+                }
                 if self.budget_hit || crate::budget::expired() {
                     return self.budget_exhausted();
                 }
                 return self.resolve_inconclusive();
             }
             Some(AllowScope::Request) if phase <= 2 => {
+                if self.transform_cap_hit {
+                    return self.transform_cap_exceeded();
+                }
                 if self.budget_hit || crate::budget::expired() {
                     return self.budget_exhausted();
                 }
@@ -890,15 +946,25 @@ impl Transaction {
         // response is already gone) nor skip logging rules outright --
         // they run under the phase-5 deadline installed by
         // process_logging, and expiry there only stops logging.
+        if self.transform_cap_hit && phase < 5 {
+            return self.transform_cap_exceeded();
+        }
         if self.budget_hit && phase < 5 {
             return self.budget_exhausted();
         }
         if self.waf.phases[phase as usize].is_empty() {
             if phase == 5 {
+                if self.transform_cap_hit {
+                    self.transform_cap_hit = false;
+                    self.anomaly("transform_expansion_limit");
+                }
                 if self.inconclusive.take().is_some() {
                     self.anomaly("evaluation_inconclusive");
                 }
                 return None;
+            }
+            if self.transform_cap_hit {
+                return self.transform_cap_exceeded();
             }
             if crate::budget::expired() {
                 return self.budget_exhausted();
@@ -937,6 +1003,17 @@ impl Transaction {
             }
             let mut acc = Vec::new();
             let hit = self.eval_chain(rule, rule, phase, &mut acc);
+            if self.transform_cap_hit {
+                if phase == 5 {
+                    if hit {
+                        self.record_match(rule, phase, acc);
+                    }
+                    self.transform_cap_hit = false;
+                    self.anomaly("transform_expansion_limit");
+                    return None;
+                }
+                return self.transform_cap_exceeded();
+            }
             if self.budget_hit || (hit && crate::budget::expired()) {
                 if phase == 5 {
                     if hit {
@@ -972,6 +1049,9 @@ impl Transaction {
                         }
                         // allow bypasses rules, not the CPU budget: an
                         // expired deadline still fails closed.
+                        if phase < 5 && self.transform_cap_hit {
+                            return self.transform_cap_exceeded();
+                        }
                         if phase < 5 && crate::budget::expired() {
                             return self.budget_exhausted();
                         }
@@ -1026,6 +1106,9 @@ impl Transaction {
         // End of phase: work that finished after the deadline without an
         // operator noticing (transforms, actions, detectors) still fails
         // closed instead of passing silently.
+        if self.transform_cap_hit && phase < 5 {
+            return self.transform_cap_exceeded();
+        }
         if crate::budget::expired() && (phase < 5 || !waf.phases[phase as usize].is_empty()) {
             if phase == 5 {
                 self.budget_hit = false;
@@ -1035,12 +1118,19 @@ impl Transaction {
             return self.budget_exhausted();
         }
         if phase == 5 {
+            if self.transform_cap_hit {
+                self.transform_cap_hit = false;
+                self.anomaly("transform_expansion_limit");
+            }
             // Logging-phase inconclusive cannot deny; record and move on
             // so the audit write still happens.
             if self.inconclusive.take().is_some() {
                 self.anomaly("evaluation_inconclusive");
             }
             return None;
+        }
+        if self.transform_cap_hit {
+            return self.transform_cap_exceeded();
         }
         if self.budget_hit || crate::budget::expired() {
             return self.budget_exhausted();
@@ -1152,4 +1242,48 @@ pub(crate) fn set_var(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, name: &[u8], op: Set
             map.insert(name.to_vec(), r.to_string().into_bytes());
         }
     }
+}
+
+/// `setvar` on a transient collection (no identity, see
+/// [`Transaction::no_identity`]): the persistent-collection semantics and
+/// bounds of [`crate::persist::PersistStore::update_checked`], applied to
+/// this transaction's view only.
+fn transient_update(
+    local: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    var: &[u8],
+    op: SetOp,
+    value: &[u8],
+) -> (Option<Vec<u8>>, Option<&'static str>) {
+    use crate::persist::{MAX_PERSIST_RECORD_BYTES, MAX_PERSIST_VALUE, MAX_PERSIST_VARS, MAX_PERSIST_VAR_NAME};
+    if var.len() > MAX_PERSIST_VAR_NAME {
+        return (None, Some("persistent variable name too large"));
+    }
+    if matches!(var, b"is_new" | b"timeout" | b"key" | b"create_time") && op != SetOp::Delete {
+        return (None, Some("persistent variable name is reserved"));
+    }
+    let cur = local.get(var).cloned();
+    let new = match op {
+        SetOp::Delete => return (None, None),
+        SetOp::Set => value.to_vec(),
+        SetOp::Add | SetOp::Sub => {
+            let a = cur.as_deref().map(crate::operators::atoi).unwrap_or(0);
+            let b = crate::operators::atoi(value);
+            (if op == SetOp::Add {
+                a.saturating_add(b)
+            } else {
+                a.saturating_sub(b)
+            })
+            .to_string()
+            .into_bytes()
+        }
+    };
+    let bytes: usize = local.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let old_bytes = cur.as_ref().map_or(0, |v| var.len() + v.len());
+    if new.len() > MAX_PERSIST_VALUE
+        || (cur.is_none() && local.len() >= MAX_PERSIST_VARS)
+        || bytes - old_bytes + var.len() + new.len() > MAX_PERSIST_RECORD_BYTES
+    {
+        return (cur, Some("persistent record bound exceeded"));
+    }
+    (Some(new), None)
 }

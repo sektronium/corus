@@ -109,7 +109,11 @@ pub const DYN_PROG_LIMIT: usize = 20_000;
 /// patterns evicted the next-needed entry every time and recompiled
 /// on every request (measured 51-272x). 128 entries with a charged
 /// byte ceiling (compiled size, not just pattern length) keeps the
-/// retained memory bounded even for attacker-sized patterns.
+/// retained memory bounded even for attacker-sized patterns. Past the
+/// capacity, eviction is random rather than LRU: LRU turns any rotation
+/// longer than the cache into a miss on every request, random eviction
+/// degrades gracefully (rotating 160 patterns keeps roughly half of the
+/// lookups as hits instead of none).
 const DYN_CACHE: usize = 128;
 const DYN_CACHE_BYTES: usize = 16 << 20;
 const DYN_PATTERN_BYTES: usize = 4 << 20;
@@ -124,9 +128,27 @@ struct DynEntry {
 }
 
 /// Small cache of compiled dynamic patterns (successes and failures),
-/// LRU-evicted under entry-count and charged-byte ceilings.
+/// randomly evicted under entry-count and charged-byte ceilings. A hit
+/// reorders nothing (the LRU move was an O(entries) memmove per hit).
 #[derive(Default)]
-pub struct DynCache(std::sync::Mutex<Vec<DynEntry>>);
+pub struct DynCache(std::sync::Mutex<DynInner>);
+
+#[derive(Default)]
+struct DynInner {
+    entries: Vec<DynEntry>,
+    /// Running sums over `entries` of `charge` and of pattern bytes.
+    charged: usize,
+    pat_bytes: usize,
+    /// Victim selection sequence (mixed with the incoming pattern hash).
+    seq: u64,
+}
+
+/// splitmix64 finalizer: victim choice for random eviction.
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
 
 /// Largest dynamic pattern accepted: the pattern can carry request
 /// data, and the cache retains it, so an unbounded pattern is a
@@ -150,12 +172,9 @@ impl DynCache {
         }
         let hash = dyn_hash(pat);
         {
-            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = g.iter().position(|e| e.hash == hash && e.pat.as_slice() == pat) {
-                let e = g.remove(i);
-                let r = e.result.clone();
-                g.push(e);
-                return r;
+            let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = g.entries.iter().find(|e| e.hash == hash && e.pat.as_slice() == pat) {
+                return e.result.clone();
             }
         }
         // Compile WITHOUT the lock: a slow compile must not serialize
@@ -171,22 +190,31 @@ impl DynCache {
             // Too large to retain without evicting everything else.
             return r;
         }
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = g.iter().position(|e| e.hash == hash && e.pat.as_slice() == pat) {
-            return g[i].result.clone();
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if let Some(e) = g.entries.iter().find(|e| e.hash == hash && e.pat.as_slice() == pat) {
+            return e.result.clone();
         }
-        g.push(DynEntry {
+        // Make room first, so the incoming entry is never the victim.
+        while !g.entries.is_empty()
+            && (g.entries.len() >= DYN_CACHE
+                || g.charged + charge > DYN_CACHE_BYTES
+                || g.pat_bytes + pat.len() > DYN_PATTERN_BYTES)
+        {
+            g.seq = g.seq.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let victim = (mix64(g.seq ^ hash) % g.entries.len() as u64) as usize;
+            let e = g.entries.swap_remove(victim);
+            g.charged -= e.charge;
+            g.pat_bytes -= e.pat.len();
+        }
+        g.charged += charge;
+        g.pat_bytes += pat.len();
+        g.entries.push(DynEntry {
             hash,
             pat: pat.to_vec(),
             result: r.clone(),
             charge,
         });
-        while g.len() > DYN_CACHE
-            || g.iter().map(|e| e.charge).sum::<usize>() > DYN_CACHE_BYTES
-            || g.iter().map(|e| e.pat.len()).sum::<usize>() > DYN_PATTERN_BYTES
-        {
-            let _ = g.remove(0);
-        }
         r
     }
 }
@@ -909,6 +937,39 @@ fn rx_impl(re: &Regex, input: &[u8], capture: bool, unfiltered: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rotating more patterns than the cache holds: LRU missed on every
+    /// lookup; random eviction keeps a share of hits, and the bounds hold.
+    #[test]
+    fn dyn_cache_rotation_past_capacity_still_hits() {
+        let c = DynCache::default();
+        let pats: Vec<Vec<u8>> = (0..160).map(|i| format!("^a{i}b+c$").into_bytes()).collect();
+        let mut prev: Vec<Option<Arc<Regex>>> = vec![None; pats.len()];
+        let (mut hits, mut lookups) = (0usize, 0usize);
+        for round in 0..8 {
+            for (i, p) in pats.iter().enumerate() {
+                let re = c.get(p).unwrap();
+                if round >= 4 {
+                    lookups += 1;
+                    if prev[i].as_ref().is_some_and(|o| Arc::ptr_eq(o, &re)) {
+                        hits += 1;
+                    }
+                }
+                prev[i] = Some(re);
+            }
+            let g = c.0.lock().unwrap();
+            assert!(g.entries.len() <= DYN_CACHE);
+            assert_eq!(g.charged, g.entries.iter().map(|e| e.charge).sum::<usize>());
+            assert_eq!(g.pat_bytes, g.entries.iter().map(|e| e.pat.len()).sum::<usize>());
+        }
+        assert!(hits * 4 >= lookups, "hits {hits}/{lookups}");
+        // a working set that fits is all hits
+        let c = DynCache::default();
+        let first: Vec<Arc<Regex>> = pats[..100].iter().map(|p| c.get(p).unwrap()).collect();
+        for (p, f) in pats[..100].iter().zip(&first) {
+            assert!(Arc::ptr_eq(f, &c.get(p).unwrap()));
+        }
+    }
     fn ev(op: &str, input: &str) -> bool {
         Operator::parse(op, None)
             .unwrap()
