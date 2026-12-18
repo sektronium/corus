@@ -72,7 +72,13 @@ denominator is not a claim of this project.
 
 - Full CRS benchmark: 640 rules, **502 synthetic cases**, dedicated
   CPU, **one machine, one day**: PL1 p50 1.27 ms, PL4 p50
-  1.87 ms, RSS 45–47 MiB.
+  1.87 ms, RSS 45–47 MiB. The merge-review tree measured PL1 p50
+  ~871 us / PL4 ~1,260 us on a slower machine; after a same-machine
+  control adjustment it looks 12-18% relatively slower than the
+  consolidation tree, with attribution unresolved (one machine per
+  tree). See [BENCHMARKS.md](BENCHMARKS.md) for the full ladder,
+  including PL2 4,760/5,340 and PL3 5,289/5,340 raw go-ftw scores
+  whose remaining failures are higher-paranoia-gated by design.
 - The benchmark covers the engine with CRS, **without network,
   without TLS, and without a production connector**. It is not
   system throughput, does not include handshake, backend, or

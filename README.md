@@ -27,11 +27,13 @@ reliability, and security — measured, not promised.
 |---|---|
 | Automated test suite | **319/319** + 3 ignored benches (`cargo test --release --locked`, 2026-12-17), clippy `-D warnings` and fmt clean |
 | CRS v4, rule-by-rule harness | **5,261/5,265 raw (99.92%)**; 5,265/5,265 with documented overrides; remaining 4 are platform cases, zero real detection failures |
-| CRS v4, official go-ftw (dedicated CPU) | **5,336/5,340 raw (99.93%)**; 5,340/5,340 with overrides |
+| CRS v4, official go-ftw (dedicated CPU) | **5,336/5,340 raw (99.93%)**; 5,340/5,340 with overrides; PL ladder PL1 3,593 · PL2 4,760 · PL3 5,289 · PL4 5,336 raw (denominator 5,340; lower levels fail PL4-gated tests by design, failure sets nested, 0 new failures) |
 | Full CRS benchmark (640 rules, 502 cases, dedicated CPU) | PL1 p50 **1.27 ms**; PL4 p50 **1.87 ms**; 502/502 cases evaluated; RSS 45–47 MiB |
 | Detectors vs. libinjection (19,503 cases) | SQLi **7,638 TP/0 FN/0 FP/4,022 TN**; XSS **4,605/0/0/2,802** on labeled cases |
 
-Declared limits, with denominators, in
+Evolution, differentials, gains **and losses** (including an unresolved
+12–18% relative p50 regression candidate on the 502-case corpus) in
+[BENCHMARKS.md](BENCHMARKS.md). Declared limits, with denominators, in
 [LIMITATIONS.md](LIMITATIONS.md): no known external user, no
 production connector, partial XML, regex without `\p{...}`, total
 equivalence with libinjection does not hold, synthetic benchmark on

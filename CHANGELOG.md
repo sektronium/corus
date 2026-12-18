@@ -17,6 +17,17 @@
 
 ## [Unreleased]
 
+### Measured evolution documented (2026-12-17/18)
+- Added `BENCHMARKS.md`: version ladder (`ba61caf` 241/241 ->
+  consolidation 303/303 -> merge review 319/319), CRS paranoia-level
+  ladder on go-ftw (PL1 3,593 · PL2 4,760 · PL3 5,289 · PL4 5,336
+  raw, denominator 5,340; PL4 5,340/5,340 with corrected CONNECT-405
+  override; failure sets nested PL3 subset PL2 subset PL1, 0 new
+  failures), latency evolution on the 502-case corpus with the
+  declared unresolved 12-18% relative p50 regression candidate
+  (one machine per tree, attribution not closed), targeted gains,
+  losses/trade-offs, and what was not tested.
+
 ### Performance
 - **Zero-allocation warm lazy DFA (`src/regex/dfa.rs`):** cache initial state ID and per-state EOI match verdicts; reuse scratch buffer in `DfaCache::step` (`regex_bench` pure DFA: `275.2` -> `152.5 ns/op`, **-44.6% / 1.80x**; with prefilter: `120.0` -> `98.3 ns/op`, **-18.1%**).
 - **Sharded regex cache pool (`src/regex/mod.rs`):** replace single `Mutex` cache pool with 16 cache-line-aligned shards (`#[repr(align(64))]`) indexed per thread to cut multi-core contention.
